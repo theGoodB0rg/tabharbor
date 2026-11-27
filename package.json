@@ -1,6 +1,6 @@
 {
   "name": "tabharbor",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let many AI agents share one logged-in Chrome at once: per-task tab leases, hard ownership, automatic cleanup. MCP + CLI, zero dependencies.",
   "type": "module",
   "bin": { "tabharbor": "bin/tabharbor.js" },

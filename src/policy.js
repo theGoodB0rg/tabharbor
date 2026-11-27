@@ -1,6 +1,17 @@
 // What agents are not allowed to do, in one place. Everything here is enforced in the daemon, so no agent,
 // prompt-injected page, or misbehaving client can talk its way around it.
+import fs from 'node:fs';
+import path from 'node:path';
 import { Err } from './errors.js';
+
+/** Where a tool may write a file: an absolute path (relative ones would land wherever the daemon happens to run).
+ *  Its folder is created. Returns the normalised path. */
+export function outputPath(p, what = 'path') {
+  if (!p || !path.isAbsolute(p)) throw new Err('bad_args', `${what} must be an absolute path.`);
+  const out = path.normalize(p);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  return out;
+}
 
 const SCHEMES = new Set(['http:', 'https:', 'file:', 'data:', 'about:']);   // not chrome://, devtools://, javascript:, extensions
 const SECRET_HEADERS = /^(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token)$/i;

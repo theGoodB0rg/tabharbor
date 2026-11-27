@@ -14,7 +14,7 @@ const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, n
 
   tabharbor mcp [--tools <packs>]    run as an MCP server over stdio (configure this in your agents).
                                      Lists the core tools; the rest go through its "extra" tool.
-                                     --tools core,devtools | all lists more up front (packs: core, page, devtools, share)
+                                     --tools core,devtools | all lists more up front (packs: core, page, devtools, share, device, net)
   tabharbor status                   who holds which lease and tabs
   tabharbor log [-n 50] [--task x]   the audit log: every action every agent took, and its outcome
   tabharbor problems                 problems agents reported about this tool, for refinement
@@ -88,7 +88,9 @@ async function main() {
   const { params, json, quiet } = parseArgs(tool, rest);
   if (cmd === 'acquire') params.detached = true;      // a CLI call is too short-lived to tie the lease to
   else params.lease ||= process.env.TABHARBOR_LEASE;
+  // The daemon runs elsewhere, so paths given relative to this shell are made absolute here.
   if (cmd === 'screenshot') params.path = path.resolve(params.path || `tabharbor-${Date.now()}.png`);
+  else if (params.path && ['pdf', 'download', 'record'].includes(cmd)) params.path = path.resolve(params.path) + (/[\\/]$/.test(params.path) ? path.sep : '');
   if (cmd === 'upload') params.files = (params.files || []).map((f) => path.resolve(f));
   const c = await Client.connect();
   const r = await c.call(cmd, params);
@@ -96,12 +98,14 @@ async function main() {
   console.log(json ? JSON.stringify(r, null, 2) : quiet && r.lease ? r.lease : r.text);
 }
 
+const dur = (s) => (s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
+
 function printStatus(s) {
   console.log(`daemon: pid ${s.pid}, up ${s.uptimeSeconds}s`);
   for (const b of s.browsers) console.log(`browser ${b.name}: ${b.connected ? 'connected' : 'not connected'}`);
   if (!s.leases.length) return console.log('leases: none');
   for (const l of s.leases) {
-    console.log(`lease ${l.id}  task="${l.task}"  browser=${l.browser}  idle ${l.idleSeconds}s  expires in ${l.expiresInSeconds}s  held by ${l.bound}`);
+    console.log(`lease ${l.id}  task="${l.task}"  browser=${l.browser}  age ${dur(l.ageSeconds)}  idle ${dur(l.idleSeconds)}  ends in ${dur(l.expiresInSeconds)}  held by ${l.bound}`);
     for (const t of l.tabs) console.log(`    ${t.name}  ${t.url}`);
   }
 }

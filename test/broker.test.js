@@ -3,7 +3,7 @@ import { CHROME_ARGS, TMP, cleanupTmp, outsider, profileDir, sleep, startSite, u
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { after, afterEach, before, test } from 'node:test';
 import { Broker } from '../src/broker.js';
 import { dispatch } from '../src/tools.js';
@@ -447,6 +447,8 @@ test('a busy lease is not expired mid-command, and the tab limit holds', async (
 });
 
 test('isolated leases get clean, mutually separate sessions and leave nothing behind', async () => {
+  const isoDirs = () => fs.readdirSync(path.dirname(TMP)).filter((n) => n.startsWith('tabharbor-iso-'));
+  const earlier = new Set(isoDirs());                                                   // other runs' dirs are not this test's
   const a = await acquire(1, 'iso-a', { browser: 'isolated' }), b = await acquire(2, 'iso-b', { browser: 'isolated' });
   await call(1, 'tab_open', { lease: a, url: `${site.url}/cookie` });
   await call(1, 'eval', { lease: a, js: 'document.cookie = "who=a; path=/"' });
@@ -454,8 +456,9 @@ test('isolated leases get clean, mutually separate sessions and leave nothing be
   assert.equal(await call(1, 'eval', { lease: a, js: 'document.title' }), 'who=a');
   await call(2, 'tab_open', { lease: b, url: `${site.url}/cookie` });
   assert.equal(await call(2, 'eval', { lease: b, js: 'document.title' }), 'none', 'second isolated lease must not see the first one\'s cookies');
-  const dir = broker.status().browsers.find((x) => x.name === 'isolated') && fs.readdirSync(path.dirname(TMP)).filter((n) => n.startsWith('tabharbor-iso-'));
-  assert.ok(dir.length >= 1);
+  assert.ok(broker.status().browsers.some((x) => x.name === 'isolated'));
+  const dir = isoDirs().filter((n) => !earlier.has(n));
+  assert.equal(dir.length, 1, 'one temp profile serves every isolated lease');
   assert.equal((await human.pages()).some((p) => p.url.endsWith('/cookie')), false, 'isolated tabs do not appear in the shared browser');
   await call(1, 'release', { lease: a });
   assert.equal(await call(2, 'eval', { lease: b, js: 'document.title' }), 'none', 'releasing one isolated lease leaves the other running');
@@ -489,6 +492,131 @@ test('a profile already open without debugging is refused, not launched a second
   assert.equal(b.leases.size, 0);
   await b.shutdown(); chrome.kill();
   await until(() => !isLocked(dir), 10000, 'plain chrome to exit');
+});
+
+test('emulation survives a full-page screenshot and later navigation', async () => {
+  const l = await acquire(1, 'emu-shot', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await call(1, 'emulate', { lease: l, device: 'iphone-15' });
+  await call(1, 'screenshot', { lease: l, fullPage: true, path: path.join(TMP, 'emu.png') });
+  // screen.width is the emulated device's; innerWidth would be the 980px layout of a page without a viewport tag.
+  assert.equal(await call(1, 'eval', { lease: l, js: 'screen.width' }), '393', 'the phone is back after the full-page capture');
+  await call(1, 'navigate', { lease: l, url: `${site.url}/page?id=after` });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'screen.width' }), '393', 'and it lasts across a navigation');
+  await call(1, 'emulate', { lease: l, reset: true });
+  await call(1, 'screenshot', { lease: l, fullPage: true, path: path.join(TMP, 'emu2.png') });
+  assert.notEqual(await call(1, 'eval', { lease: l, js: 'screen.width' }), '393');
+  await call(1, 'release', { lease: l });
+});
+
+test('a click that makes its popup close itself is reported done; stale refs say nothing was done', async () => {
+  const l = await acquire(1, 'self-close');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/opener` });
+  await call(1, 'click', { lease: l, target: '#open' });
+  await until(async () => /t2/.test(await call(1, 'tab_list', { lease: l })), 5000, 'popup adoption');
+  await call(1, 'tab_select', { lease: l, tab: 't2' });
+  await call(1, 'wait', { lease: l, selector: '#done' });
+  const ref = (await call(1, 'snapshot', { lease: l, interactive: true })).match(/button "Continue as Ada" \[ref=(e\d+)\]/)[1];
+  const out = await call(1, 'click', { lease: l, target: ref });
+  assert.match(out, /^clicked e\d+/); assert.match(out, /tab then closed/);
+  await until(async () => !/t2/.test(await call(1, 'tab_list', { lease: l })), 5000, 'popup gone from the lease');
+  // A ref whose element has gone is refused, and the message says nothing happened.
+  await call(1, 'tab_select', { lease: l, tab: 't1' });
+  const linkRef = (await call(1, 'snapshot', { lease: l, interactive: true })).match(/link "Sign in" \[ref=(e\d+)\]/)[1];
+  await call(1, 'eval', { lease: l, js: 'document.getElementById("open").remove()' });
+  await assert.rejects(call(1, 'click', { lease: l, target: linkRef }), (e) => e.code === 'stale_ref' && /Nothing was done/.test(e.message));
+  await call(1, 'release', { lease: l });
+});
+
+test('lease limits: idle time is capped, a lease has a maximum length, and a late call learns why its lease ended', async () => {
+  const r = await dispatch(broker, 1, 'acquire', { task: 'greedy', ttlMinutes: 100000 });
+  assert.match(r.text, /reclaimed after 60 min \(the most this machine allows; you asked for 100000\)/);
+  assert.ok(broker.status().leases.find((x) => x.task === 'greedy').expiresInSeconds <= 3600);
+  await call(1, 'release', { lease: r.lease });
+  await assert.rejects(call(1, 'tab_list', { lease: r.lease }), (e) => e.code === 'no_lease' && /task "greedy" ended at .*released/.test(e.message));
+  const rows = fs.readFileSync(path.join(process.env.TABHARBOR_HOME, 'audit.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x));
+  assert.equal(rows.at(-1).task, 'greedy', 'the refused call is still attributed to its task');
+  assert.match(rows.at(-1).msg, /ended at/, 'and the audit log keeps the error message');
+  const short = new Broker(cfg({ maxLeaseHours: 1 / 3600 }));                        // one second
+  const s = (await dispatch(short, 1, 'acquire', { task: 'long-runner' })).lease;
+  for (let i = 0; i < 4; i++) { await sleep(500); await dispatch(short, 1, 'tab_list', { lease: s }).catch(() => {}); }   // kept busy, never idle
+  await until(() => short.leases.size === 0, 10000, 'lease ended at its maximum length');
+  await assert.rejects(dispatch(short, 1, 'tab_list', { lease: s }), (e) => /maximum lease length/.test(e.message));
+  await short.shutdown();
+});
+
+test('stats count an image at what a model pays for it, not its base64 length', async () => {
+  const { imageTokens } = await import('../src/audit.js');
+  const l = await acquire(1, 'img-cost');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  const shot = await dispatch(broker, 1, 'screenshot', { lease: l });
+  assert.ok(shot.image.length / 4 > 2 * 1600, 'as base64 text, even a simple page is several times the true cost');
+  const row = fs.readFileSync(path.join(process.env.TABHARBOR_HOME, 'audit.log'), 'utf8').trim().split('\n').map((x) => JSON.parse(x)).findLast((x) => x.tool === 'screenshot');
+  assert.ok(row.imgTokens > 100 && row.imgTokens <= 1600 && row.outTokens < 1700, `image counted as ${row.imgTokens} tokens`);
+  // 1000x1000 is ~1333 tokens; 1263x8000 (a tall full page) is shrunk to fit, so ~1500, not millions.
+  const png = (w, h) => { const b = Buffer.alloc(24); b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20); return b.toString('base64'); };
+  assert.equal(imageTokens(png(1000, 1000)), 1334); assert.ok(imageTokens(png(1263, 8000)) < 1600);
+  await call(1, 'release', { lease: l });
+});
+
+test('download: from a link, from a url with the session, by catching a scripted download, and from a blob', async () => {
+  const dir = path.join(TMP, 'downloads');
+  const l = await acquire(1, 'dl', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/dl` });
+  await call(1, 'cookies', { lease: l, action: 'set', name: 'sid', value: 'abc123' });
+  // A link target into a folder: the server's file name is kept, and the tab's cookie went with the request.
+  const a = await call(1, 'download', { lease: l, target: '#link', path: dir + path.sep });
+  assert.match(a, /saved .*report\.txt/);
+  assert.match(fs.readFileSync(path.join(dir, 'report.txt'), 'utf8'), /cookie=sid=abc123/);
+  // Same folder again: nothing is overwritten.
+  assert.match(await call(1, 'download', { lease: l, url: '/file', path: dir }), /report \(2\)\.txt/);
+  // A redirect to another host does not carry this host's cookies.
+  const hop = path.join(dir, 'hop.txt');
+  await call(1, 'download', { lease: l, url: `/hop?to=${encodeURIComponent(site.altUrl + '/file')}`, path: hop });
+  assert.equal(fs.readFileSync(hop, 'utf8'), 'file body; cookie=');
+  // A button whose script creates and clicks a link: the download it starts is caught.
+  const s = await call(1, 'download', { lease: l, target: '#scripted', path: path.join(dir, 'scripted.txt') });
+  assert.match(s, /saved .*scripted\.txt/); assert.match(fs.readFileSync(path.join(dir, 'scripted.txt'), 'utf8'), /file body/);
+  // A blob link only exists inside the page.
+  await call(1, 'click', { lease: l, target: '#blob' });
+  await call(1, 'download', { lease: l, target: '#bloblink', path: path.join(dir, 'blob.txt') });
+  assert.equal(fs.readFileSync(path.join(dir, 'blob.txt'), 'utf8'), 'made in page');
+  await assert.rejects(call(1, 'download', { lease: l, url: '/file', path: 'relative.txt' }), rejectsWith('bad_args'));
+  await assert.rejects(call(1, 'download', { lease: l, target: 'h1, title', path: dir }), (e) => ['no_download', 'not_found', 'not_visible'].includes(e.code));
+  await call(1, 'release', { lease: l });
+  // Scope applies to every hop, not only the first URL.
+  const host = new URL(site.url).hostname;
+  const sc = await acquire(2, 'dl-scoped', { browser: 'isolated', allowedSites: [host] });
+  await call(2, 'tab_open', { lease: sc, url: `${site.url}/dl` });
+  await assert.rejects(call(2, 'download', { lease: sc, url: `/hop?to=${encodeURIComponent(site.altUrl + '/file')}`, path: hop }), rejectsWith('out_of_scope'));
+  await call(2, 'release', { lease: sc });
+});
+
+const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
+test('record: a video of the tab is saved; a bad path keeps the recording running', { skip: !hasFfmpeg && 'ffmpeg not installed' }, async () => {
+  const l = await acquire(1, 'rec', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=rec` });
+  assert.match(await call(1, 'record', { lease: l, action: 'start' }), /recording this tab/);
+  await assert.rejects(call(1, 'record', { lease: l, action: 'start' }), rejectsWith('bad_args'));
+  for (const v of ['one', 'two', 'three']) { await call(1, 'fill', { lease: l, target: '#in', value: v }); await call(1, 'click', { lease: l, target: '#add' }); await sleep(200); }
+  assert.match(await call(1, 'screenshot', { lease: l, path: path.join(TMP, 'mid.png') }), /saved/, 'screenshots still work while recording');
+  await assert.rejects(call(1, 'record', { lease: l, action: 'stop', path: path.join(TMP, 'demo.avi') }), rejectsWith('bad_args'));
+  const out = path.join(TMP, 'demo.mp4');
+  assert.match(await call(1, 'record', { lease: l, action: 'stop', path: out }), /saved .*demo\.mp4 \(\d+\.\ds, \d+ frames/);
+  assert.ok(fs.statSync(out).size > 1000);
+  await assert.rejects(call(1, 'record', { lease: l, action: 'stop', path: out }), rejectsWith('bad_args'));
+  await call(1, 'release', { lease: l });
+});
+
+test('an idle shared browser can be let go and is reconnected on the next acquire', async () => {
+  const b = new Broker(cfg({ disconnectIdleMinutes: 1 / 60 }));                       // one second
+  const l = (await dispatch(b, 1, 'acquire', { task: 'brief' })).lease;
+  await dispatch(b, 1, 'release', { lease: l });
+  await until(() => !b.status().browsers.find((x) => x.name === 'main').connected, 15000, 'idle disconnect');
+  const again = (await dispatch(b, 1, 'acquire', { task: 'again' })).lease;
+  assert.match((await dispatch(b, 1, 'tab_open', { lease: again, url: `${site.url}/page?id=back` })).text, /page back/);
+  await dispatch(b, 1, 'release', { lease: again });
+  await b.shutdown();
 });
 
 function isLocked(dir) {

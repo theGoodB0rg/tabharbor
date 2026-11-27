@@ -17,7 +17,7 @@ const INSTRUCTIONS = 'Shared browser access for concurrent agents. Workflow: acq
 // The one standing entry for everything that is not listed: a few dozen tokens instead of a few thousand.
 const EXTRA = {
   name: 'extra',
-  description: 'Less common tools: more page actions, DevTools (console, network, inject, inspect, audit), and sharing (see or take over other tabs, see other agents\' activity). Call with no arguments to list them with their parameters; call with "tool" and "args" to run one.',
+  description: 'Less common tools: more page actions, DevTools (console, network, inject, inspect, audit), sharing (see or take over other tabs, see other agents\' activity), devices and video recording, and network (requests, cookies, file downloads). Call with no arguments to list them with their parameters; call with "tool" and "args" to run one.',
   inputSchema: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } }, additionalProperties: false },
 };
 

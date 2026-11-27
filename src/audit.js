@@ -4,7 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const MAX_BYTES = 20_000_000;   // then the file is rotated to <name>.1 (one generation kept)
-const clip = (v) => (typeof v === 'string' && v.length > 4000 ? v.slice(0, 4000) + `… (+${v.length - 4000} chars)` : v);
+const clip = (v, n = 4000) => (typeof v === 'string' && v.length > n ? v.slice(0, n) + `… (+${v.length - n} chars)` : v);
+const LEGACY_IMAGE_TOKENS = 1600;   // rows written before image tokens were estimated counted base64 text; cap them
+
+/** What an image costs a model to read, not the length of its base64: Claude's published rule (the image is scaled to
+ *  fit 1568 px on its long edge and ~1.15 megapixels, then ~750 pixels per token). Other models differ, but by far
+ *  less than base64 length/4 does. Reads the size from the PNG header. */
+export function imageTokens(base64png) {
+  const b = Buffer.from(base64png.slice(0, 32), 'base64');
+  const w = b.readUInt32BE(16), h = b.readUInt32BE(20);
+  if (!w || !h) return 0;
+  const s = Math.min(1, 1568 / Math.max(w, h), Math.sqrt(1_150_000 / (w * h)));
+  return Math.ceil((w * s) * (h * s) / 750);
+}
+const tokensOf = (r) => (r.img && r.imgTokens === undefined ? Math.min(r.outTokens || 0, LEGACY_IMAGE_TOKENS) : r.outTokens || 0);
 
 export class Audit {
   #file; #writes = 0;
@@ -16,6 +29,9 @@ export class Audit {
       fs.appendFileSync(this.#file, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 });
     } catch {}   // auditing must never be the reason a task fails
   }
+
+  /** An error message as it will be stored: enough to diagnose afterwards, never unbounded. */
+  static message(e) { return e?.message ? clip(String(e.message), 500) : undefined; }
 
   /** Arguments as they will be stored: no lease id (it is a credential), long values clipped, password text masked. */
   static args(params, secret) {
@@ -49,7 +65,7 @@ export class Audit {
       const s = by.get(r.tool) || { n: 0, errors: 0, ms: [], tokens: [] };
       s.n++; if (!r.ok) s.errors++;
       if (typeof r.ms === 'number') s.ms.push(r.ms);
-      if (typeof r.outTokens === 'number') s.tokens.push(r.outTokens);
+      if (typeof r.outTokens === 'number') s.tokens.push(tokensOf(r));
       by.set(r.tool, s);
     }
     const med = (a) => (a.length ? a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)] : 0);
@@ -57,7 +73,7 @@ export class Audit {
     const head = `${'tool'.padEnd(16)}${'calls'.padStart(7)}${'err%'.padStart(7)}${'med ms'.padStart(8)}${'med tok'.padStart(9)}${'tok total'.padStart(11)}`;
     const body = [...by.entries()].sort((a, b) => sum(b[1].tokens) - sum(a[1].tokens)).map(([tool, s]) =>
       `${tool.padEnd(16)}${String(s.n).padStart(7)}${(s.errors / s.n * 100).toFixed(0).padStart(6)}%${String(med(s.ms)).padStart(8)}${String(med(s.tokens)).padStart(9)}${String(sum(s.tokens)).padStart(11)}`);
-    const totTok = sum(calls.map((r) => r.outTokens || 0));
+    const totTok = sum(calls.map(tokensOf));
     return `${calls.length} calls, ${new Set(calls.map((r) => r.task)).size} tasks, ~${totTok} output tokens total\n\n${head}\n${body.join('\n')}`;
   }
 
@@ -69,7 +85,8 @@ export class Audit {
       const head = `${r.at.replace('T', ' ').slice(0, 19)}  ${(r.task || '-').padEnd(18)} `;
       if (r.event) return `${head}** ${r.event}${r.reason ? ` (${r.reason})` : ''}${r.browser ? ` on ${r.browser}` : ''}`;
       const args = Object.entries(r.args || {}).map(([k, v]) => `${k}=${typeof v === 'string' ? JSON.stringify(v.length > 120 ? v.slice(0, 120) + '…' : v) : JSON.stringify(v)}`).join(' ');
-      return `${head}${r.tool} ${args}${r.tab ? `  [${r.tab} ${r.url || ''}]` : ''}  → ${r.ok ? 'ok' : r.error} ${r.ms}ms`;
+      const outcome = r.ok ? 'ok' : `${r.error}${r.msg ? `: ${clip(r.msg, 160)}` : ''}`;
+      return `${head}${r.tool} ${args}${r.tab ? `  [${r.tab} ${r.url || ''}]` : ''}  → ${outcome} ${r.ms}ms`;
     }).join('\n') || 'no audit entries';
   }
 }

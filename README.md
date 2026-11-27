@@ -81,8 +81,8 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Read | `snapshot` (accessibility tree with element refs; `interactive`, `selectors`, `within: <selector>` to read one region, `changes: true` for only what changed since last), `text`, `screenshot`, `eval` (uniform record arrays come back as compact rows, not repeated-key JSON) |
 | Act | `click` (`via: mouse \| js \| keyboard`), `fill`, `type`, `press`, `hover`, `scroll`, `upload`, `dialog` |
 | DevTools | `console` (log, errors, exceptions), `network` (request list; with an id: headers, sent body, response body), `inject` (script that runs now and on every later page load) |
-| Net | `request` (send an HTTP request carrying the page's session), `route` (block or stub matching requests), `cookies` (read / set / delete) |
-| Device | `emulate` (device or custom viewport + UA), `geolocation`, `timezone`, `offline`, `pdf` |
+| Net | `request` (send an HTTP request carrying the page's session), `route` (block or stub matching requests), `cookies` (read / set / delete), `download` (save a file with the tab's login: from a URL, a link, or by clicking something that starts a download) |
+| Device | `emulate` (device or custom viewport + UA, kept across navigations and full-page screenshots), `geolocation`, `timezone`, `offline`, `pdf`, `record` (video of the tab to .mp4 / .webm / .gif; needs ffmpeg) |
 | Feedback | `report_problem` (an agent records that the tool itself misbehaved, with its last audited actions attached, in `~/.tabharbor/problems.md`) |
 | Diagnose | `inspect` (selector, role, attributes, event listeners, what covers the element, every way to activate it), `audit` (structural accessibility check) |
 
@@ -100,14 +100,14 @@ Tool definitions take up context in every agent session, so the MCP server lists
 | `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
 | `share` | `tabs_all`, `tab_take`, `activity` |
-| `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf` |
-| `net` | `request`, `route`, `cookies` |
+| `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf`, `record` |
+| `net` | `request`, `route`, `cookies`, `download` |
 
 To list more up front for an agent that uses them constantly: `tabharbor mcp --tools core,net`, or `--tools all`, or set `TABHARBOR_TOOLS`. The CLI always has every tool and costs no context at all. New capabilities are added as new packs, so they cost nothing until asked for.
 
 ### Measuring efficiency over time
 
-Every call is recorded with its output size (tokens), latency and outcome, so the trade-offs are measurable rather than guessed. `tabharbor stats` aggregates the audit log into a per-tool table — calls, error rate, median latency, median and total output tokens — ordered by how many tokens each tool has cost. That is the evidence for deciding whether a capability earns its place, or whether a format change (compact record rows, `within`, `changes`) actually paid off.
+Every call is recorded with its output size (tokens), latency and outcome, so the trade-offs are measurable rather than guessed. `tabharbor stats` aggregates the audit log into a per-tool table — calls, error rate, median latency, median and total output tokens — ordered by how many tokens each tool has cost. Text is counted at about 4 characters a token; an image at what a model pays to look at it (estimated from its pixel size, at most about 1,600 tokens), not the length of its base64. Failed calls keep their error message, so `tabharbor log` shows why something failed. That is the evidence for deciding whether a capability earns its place, or whether a format change (compact record rows, `within`, `changes`) actually paid off.
 
 ### Human commands
 
@@ -134,7 +134,12 @@ tabharbor doctor                 check Chrome, configured browsers, daemon
     "other": { "port": 9224 }
   },
   "leaseTtlMinutes": 15,
+  "maxLeaseTtlMinutes": 60,
+  "maxLeaseHours": 8,
+  "disconnectIdleMinutes": 0,
   "maxTabsPerLease": 10,
+  "maxDownloadMB": 500,
+  "ffmpegPath": null,
   "isolated": { "headless": true },
   "blockedSites": ["mybank.com"],
   "allowTakeover": true,
@@ -146,18 +151,21 @@ tabharbor doctor                 check Chrome, configured browsers, daemon
 
 A browser entry is one of: `userDataDir` (found through Chrome's `DevToolsActivePort` file, launched if not running), `port` (attach only), or `endpoint` (a full `ws://` URL). Optional: `profileDirectory`, `args`, `launch: false`. Two entries may not share a `userDataDir`: one Chrome process serves a whole user data directory.
 
+Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never past `maxLeaseTtlMinutes`, and every lease ends `maxLeaseHours` after it began however busy it is (the agent acquires again; the end is in the audit log). `disconnectIdleMinutes` drops the connection to a shared browser once no lease has used it for that long; it is off by default because with Chrome's opt-in debugging every reconnect shows the "Allow" prompt again, and Chrome's debugging switch stays on either way.
+
 ## Guarantees, and how each is enforced
 
 | Guarantee | Mechanism |
 |---|---|
 | A task cannot touch another task's tabs or yours by accident | Tabs are addressed by a name (`t1`) that only resolves inside the caller's lease, and the daemon attaches only to tabs a lease created or explicitly took. The single way across is `tab_take`: it must name the tab, refuses one another task holds unless `steal: true`, tells the task that lost it, and never closes a tab it did not create. |
 | No silent switch to another tab | A closed or crashed tab makes commands fail with `tab_gone`. The lease's "current tab" is cleared, never re-pointed. |
-| No stale element mix-ups | Element refs are never reused; after navigation they fail with `stale_ref`. |
+| No stale element mix-ups | Element refs are never reused; after navigation, or once their element is removed, they fail with `stale_ref`, which says nothing was done and whether the page moved on by itself. |
+| No false failures | A click or key press that makes its own tab close (a sign-in popup finishing) is reported as done, not as an error an agent might answer by doing it again. |
 | No wrong-element clicks | A click whose target is covered fails with `obscured` instead of landing on the overlay. |
 | No double launch on one profile | One daemon is the only launcher; concurrent requests share one attempt. A profile already open without debugging is refused (`profile_in_use`), never launched again. |
 | No global lock | Commands are serialised per tab only. Different tabs and leases run fully in parallel. |
-| No orphans when an agent crashes | MCP: the agent's exit closes the pipe and the daemon reclaims its leases at once. CLI: `--owner-pid`, plus an idle timeout on every lease. |
-| No orphans when the daemon crashes | Owned tab ids are journaled; the next daemon closes leftovers when it connects. Leftover isolated browsers are shut down and their temp profiles deleted. |
+| No orphans when an agent crashes | MCP: the agent's exit closes the pipe and the daemon reclaims its leases at once. CLI: `--owner-pid`, plus an idle timeout and a maximum length on every lease. A call on a lease that has ended is told when and why it ended. |
+| No orphans when the daemon crashes | Owned tab ids are journaled; the next daemon closes leftovers when it connects. Leftover isolated browsers are shut down and their temp profiles deleted; a temp profile Windows would not let go of is swept at the next start. |
 | No stale locks | The daemon is a singleton by owning a named pipe (unix socket elsewhere). There are no lock or pid files. |
 | Shutdown never interrupts a task | `stop` is refused while leases exist unless `--force`. Stopping never closes the shared browser. |
 | Browser restarts are survived | When Chrome goes away, leases stay, their tabs are reported gone, and the next `tab_open` reconnects (or relaunches). |
@@ -184,6 +192,8 @@ Tabharbor drives a browser that is signed in to your accounts. The approach is t
 | Secrets in logs | The activity view other agents see never contains typed text. The audit log keeps typed text except for password fields. |
 | Prompt injection from page content | Agents are told in the server instructions that page content is data, not instructions. This reduces the risk; it cannot remove it, which is why the blocklist exists. |
 | Taking over your open tabs | Explicit (`tab_take`), refused for blocked sites, and can be turned off entirely with `allowTakeover: false`. |
+| Files fetched by `download` | Fetched by the daemon with only the cookies Chrome holds for that exact URL. Redirects are followed by hand, and `blockedSites` and the task's scope are checked at every hop, so cookies never follow a redirect to another host. Size is capped (`maxDownloadMB`). No browser-wide download setting is changed. |
+| Agents holding the browser indefinitely | `maxLeaseTtlMinutes` caps what an agent can ask for; `maxLeaseHours` ends every lease regardless. |
 | Malformed or oversized tool input | Every call is checked against the tool's schema: unknown parameters, wrong types and invalid choices are rejected. |
 
 What it does not defend against: other software running as your own user. Anything on your account can already attach to Chrome's debugging port directly, so lease ids are collision guards between cooperating agents, not secrets from hostile local programs. JavaScript run with `eval` or `inject` has the page's own powers on that site (it can read non-HttpOnly cookies there), which is the point of those tools; block the sites where that is unacceptable.
@@ -212,7 +222,7 @@ These are enforced in the daemon, so an agent cannot talk its way past them. The
 ## Limits to know about
 
 - Nested cross-origin iframes (an OOPIF inside an OOPIF) are read one level deep.
-- Downloads to a per-lease folder are not implemented yet. `route` mocks and blocks but does not rewrite a real response body mid-flight.
+- A download started by clicking also lands in Chrome's own Downloads folder when Chrome does not announce it (it is cancelled when it does). `record` needs ffmpeg; without it the frames are kept and their folder is named. `route` mocks and blocks but does not rewrite a real response body mid-flight.
 - `audit` is a structural check, not a WCAG certification (no colour contrast).
 - `request` runs in the page, so cross-origin targets follow the browser's CORS rules.
 - A tab for a profile you did not use most recently opens in the foreground of that profile's window (a Chrome limitation without an extension).
@@ -220,12 +230,11 @@ These are enforced in the daemon, so an agent cannot talk its way past them. The
 
 ## Roadmap
 
-1. Downloads into a per-lease folder.
-2. Response rewriting (modify a real response mid-flight), completing the net set.
-3. Optional confirmation gate for sensitive actions (purchases, deletes).
-4. Optional own-window mode per lease as a visible ownership marker.
-5. Streamable HTTP MCP endpoint alongside stdio.
-6. macOS and Linux test runs; publish to npm.
+1. Response rewriting (modify a real response mid-flight), completing the net set.
+2. Optional confirmation gate for sensitive actions (purchases, deletes).
+3. Optional own-window mode per lease as a visible ownership marker.
+4. Streamable HTTP MCP endpoint alongside stdio.
+5. macOS and Linux test runs; publish to npm.
 
 ## Layout
 
@@ -236,6 +245,8 @@ src/browser.js     find / launch / connect a Chrome; isolated browser
 src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
 src/devtools.js    console, network log and script injection for a tab
 src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
+src/download.js    save files with a tab's login, re-checking policy at every redirect
+src/record.js      video of a tab from the screencast, joined with ffmpeg
 src/format.js      compact rendering of record lists (fewer tokens)
 src/broker.js      leases, ownership, take-over, scope, activity log, reaping, crash journal
 src/policy.js      the configurable limits: blocked/allowed sites, rate limit, headers, argument checks

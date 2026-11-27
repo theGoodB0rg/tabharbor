@@ -2,10 +2,9 @@
 // the core driver stays small and these only load when their pack is used. Each function returns a string for the
 // agent. Everything here is scoped to the lease's own tab session, so it never changes the user's other tabs.
 import fs from 'node:fs';
-import path from 'node:path';
 import { Err } from './errors.js';
 import { toText } from './format.js';
-import { redactHeaders } from './policy.js';
+import { outputPath, redactHeaders } from './policy.js';
 
 const DEVICES = {
   'iphone-15': { width: 393, height: 852, mobile: true, ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1' },
@@ -17,7 +16,7 @@ const DEVICES = {
 // ---- emulation ----------------------------------------------------------------------------------------------
 export async function emulate(tab, { device, width, height, mobile, userAgent, reset } = {}) {
   if (reset) {
-    await tab.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+    await tab.setViewport(null).catch(() => {});
     await tab.send('Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
     return 'emulation reset to the real device';
   }
@@ -28,7 +27,7 @@ export async function emulate(tab, { device, width, height, mobile, userAgent, r
     w ??= d.width; h ??= d.height; m ??= d.mobile; ua ??= d.ua;
   }
   if (w == null || h == null) throw new Err('bad_args', 'emulate needs a device, or width and height.');
-  await tab.send('Emulation.setDeviceMetricsOverride', { width: Math.round(w), height: Math.round(h), deviceScaleFactor: 0, mobile: !!m });
+  await tab.setViewport({ width: Math.round(w), height: Math.round(h), deviceScaleFactor: 0, mobile: !!m });
   if (ua) await tab.send('Emulation.setUserAgentOverride', { userAgent: ua });
   return `emulating ${device || `${w}x${h}`}${m ? ' (mobile)' : ''}${ua ? ' with its user agent' : ''}`;
 }
@@ -58,10 +57,9 @@ export async function offline(tab, { offline = true } = {}) {
 export async function pdf(tab, { path: out, landscape = false } = {}) {
   const { data } = await tab.send('Page.printToPDF', { landscape, printBackground: true }, 30000);
   if (!out) return { text: `PDF is ${Math.round(data.length * 3 / 4 / 1024)} kB; pass "path" to save it (base64 is too large to return).` };
-  if (!path.isAbsolute(out)) throw new Err('bad_args', 'pdf path must be absolute.');
-  fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, Buffer.from(data, 'base64'));
-  return `saved ${out}`;
+  const file = outputPath(out, 'pdf path');
+  fs.writeFileSync(file, Buffer.from(data, 'base64'));
+  return `saved ${file}`;
 }
 
 // ---- cookies ------------------------------------------------------------------------------------------------

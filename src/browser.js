@@ -171,10 +171,19 @@ export class Browser {
     } finally { cdp.send('Target.closeTarget', { targetId }).catch(() => {}); }
   }
 
-  /** Display name of the profile a context belongs to, when it has been learned. */
-  profileName(cdp, ctx) {
-    const folder = this.contextMap(cdp).get(ctx);
-    return folder ? this.profiles().find((p) => p.folder === folder)?.name || folder : '';
+  /** A function naming the profile of each given context. Contexts not learned yet are worked out where it is
+   *  certain: the profile new tabs land in is asked of Chrome, and if exactly one context and exactly one open
+   *  profile (Local State's last_active_profiles) are still unaccounted for, they are the same. Otherwise "?". */
+  async profileNamer(cdp, contexts) {
+    let state = {}; try { state = JSON.parse(fs.readFileSync(path.join(this.cfg.userDataDir, 'Local State'), 'utf8')).profile; } catch {}
+    const names = Object.fromEntries(Object.entries(state.info_cache || {}).map(([folder, v]) => [folder, v.name || folder]));
+    if (Object.keys(names).length < 2) return () => '';          // one profile: nothing to tell apart
+    const map = this.contextMap(cdp), unique = [...new Set(contexts)];
+    if (unique.some((c) => !map.has(c))) await this.#identifyCurrent(cdp).catch(() => {});
+    const unknown = unique.filter((c) => !map.has(c));
+    const unclaimed = (state.last_active_profiles || []).filter((f) => ![...map.values()].includes(f));
+    const guess = unknown.length === 1 && unclaimed.length === 1 ? { [unknown[0]]: unclaimed[0] } : {};
+    return (ctx) => { const f = map.get(ctx) ?? guess[ctx]; return f ? names[f] || f : '?'; };
   }
   /** Ask the running Chrome to open `url` in a given profile. It appears as a new tab in that profile's window. */
   openInProfile(folder, url) {
@@ -194,10 +203,22 @@ export class IsolatedBrowser extends Browser {
   }
   async destroy() {
     const dir = this.cfg.userDataDir;
+    const exited = this.process && this.process.exitCode === null ? new Promise((r) => this.process.once('exit', r)) : null;
     try { await this.cdp?.send('Browser.close', {}, undefined, 3000); } catch {}
     this.disconnect();
-    try { this.process?.kill(); } catch {}
+    // Chrome keeps its profile files open until it has fully exited, so wait for that before deleting them.
+    if (exited && !await Promise.race([exited.then(() => true), sleep(5000).then(() => false)])) { try { this.process.kill(); } catch {} await Promise.race([exited, sleep(3000)]); }
     await removeDir(dir);
+  }
+}
+
+/** Isolated profiles a daemon could not delete (Windows can hold files a while after Chrome exits) are swept at the
+ *  next start. Only ones untouched for an hour and not locked by a running Chrome, so a live session is never hit. */
+export function sweepStaleIsolated() {
+  let names = []; try { names = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('tabharbor-iso-')); } catch {}
+  for (const n of names) {
+    const dir = path.join(os.tmpdir(), n);
+    try { if (Date.now() - fs.statSync(dir).mtimeMs > 3600000 && !profileInUse(dir)) removeDir(dir); } catch {}
   }
 }
 
@@ -212,7 +233,7 @@ export async function reapIsolated(dir) {
 }
 
 async function removeDir(dir) {
-  for (let i = 0; i < 20; i++) {   // Chrome releases its files a moment after exiting
+  for (let i = 0; i < 60; i++) {   // Chrome releases its files a moment after exiting (up to ~15 s on Windows)
     try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch { await sleep(250); }
   }
 }

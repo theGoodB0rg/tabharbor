@@ -41,6 +41,13 @@ const PAGES = {
   // /parent embeds an iframe whose src is given as ?src=… (used cross-origin: localhost parent, 127.0.0.1 child).
   '/parent': (q) => `<title>parent</title><h1>Parent</h1><iframe src="${q.src}" title="payment" style="width:400px;height:200px"></iframe>`,
   '/inner': () => `<title>inner</title><h2>Inner frame</h2><input id="card" aria-label="Card number"><button id="pay" onclick="document.title='paid'">Pay now</button>`,
+  // A popup that closes itself when its button is clicked, like a sign-in window finishing.
+  '/opener': () => `<title>opener</title><a id="open" href="/closer" target="_blank">Sign in</a>`,
+  '/closer': () => `<title>closer</title><button id="done" onclick="window.close()">Continue as Ada</button>`,
+  // Downloads: a plain link, a script that makes a link and clicks it, and a blob built in the page.
+  '/dl': () => `<title>dl</title><a id="link" href="/file">Report</a>
+    <button id="scripted" onclick="const a = document.createElement('a'); a.href = '/file?via=script'; a.download = ''; document.body.append(a); a.click()">Download</button>
+    <button id="blob" onclick="const a = document.createElement('a'); a.href = window.URL.createObjectURL(new Blob(['made in page'])); a.id = 'bloblink'; a.textContent = 'blob'; document.body.append(a)">Make</button>`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);
 
@@ -50,6 +57,9 @@ export function startSite() {
       const u = new URL(req.url, 'http://x');
       // /echo reflects the request headers so tests can confirm a per-lease header arrived.
       if (u.pathname === '/echo') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(req.headers)); }
+      // /file is an attachment that reports which cookies reached it; /hop redirects to wherever ?to= says.
+      if (u.pathname === '/file') { res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="report.txt"' }); return res.end(`file body; cookie=${req.headers.cookie || ''}`); }
+      if (u.pathname === '/hop') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); }
       const page = PAGES[u.pathname];
       const json = JSON_PATHS.has(u.pathname);
       res.writeHead(page ? 200 : 404, { 'content-type': json ? 'application/json' : 'text/html' });

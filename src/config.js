@@ -36,7 +36,13 @@ const DEFAULTS = {
   browsers: { default: { userDataDir: defaultChromeUserDataDir() } },
   chromePath: null,
   leaseTtlMinutes: 15,     // a lease nobody has used for this long is reclaimed
+  maxLeaseTtlMinutes: 60,  // the most idle time an agent may ask for on acquire (ttlMinutes is clamped to it)
+  maxLeaseHours: 8,        // every lease ends this long after it began, however active; the agent acquires again
+  disconnectIdleMinutes: 0, // drop the connection to a shared browser after no lease has used it this long (0 = keep it).
+                           // With Chrome's opt-in debugging, reconnecting shows its "Allow" prompt again.
   maxTabsPerLease: 10,
+  maxDownloadMB: 500,      // largest file the download tool will save
+  ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
   isolated: { headless: true },
   blockedSites: [],        // hosts agents may never open, take over or act on, e.g. "mybank.com"
   allowTakeover: true,     // may agents take over tabs that are already open (tab_take)
@@ -45,14 +51,20 @@ const DEFAULTS = {
   showSecretHeaders: false, // show Cookie/Authorization header values in the network tool
 };
 
+/** A config with every setting present: the user's values over the defaults. */
+export function withDefaults(user = {}) { return { ...DEFAULTS, ...user, isolated: { ...DEFAULTS.isolated, ...user.isolated } }; }
+
 export function loadConfig() {
   let user = {};
   if (fs.existsSync(CONFIG_FILE)) {
     try { user = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); }
     catch (e) { throw new Err('bad_config', `${CONFIG_FILE} is not valid JSON: ${e.message}`); }
   }
-  const cfg = { ...DEFAULTS, ...user, isolated: { ...DEFAULTS.isolated, ...user.isolated } };
+  const cfg = withDefaults(user);
   if (cfg.browsers.isolated) throw new Err('bad_config', '"isolated" is a reserved browser name.');
+  for (const k of ['leaseTtlMinutes', 'maxLeaseTtlMinutes', 'maxLeaseHours', 'maxTabsPerLease', 'maxDownloadMB']) {
+    if (!(Number(cfg[k]) > 0)) throw new Err('bad_config', `"${k}" must be a positive number.`);
+  }
   if (!cfg.browsers[cfg.defaultBrowser]) throw new Err('bad_config', `defaultBrowser "${cfg.defaultBrowser}" is not defined under "browsers".`);
   // Two entries that could launch Chrome on the same profile would race each other, so that is rejected up front.
   const seen = new Map();

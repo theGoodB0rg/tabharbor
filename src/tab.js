@@ -42,8 +42,11 @@ const IN_PAGE = `
 
 export class Tab {
   #cdp; #refs = new Map(); #refByNode = new Map(); #nextRef = 0; #queue = Promise.resolve(); #listeners = []; #dialogWaiters = new Set();
-  #refLines = null; #onFrame = null; #lastSnapshot = null;
+  #refLines = null; #lastSnapshot = null; #snapUrl = null;
   #oopif = new Map();   // frameId (== child targetId) -> child session, for cross-origin iframes
+  frameSinks = new Set();   // receivers of screencast frames (screenshot, record); frames are acknowledged once, here
+  recorder = null;  // an active recording (record.js), if any
+  viewport = null;  // device metrics set by emulate; re-applied after anything that resizes the tab
   gone = null;      // null while alive, otherwise the reason string
   dialog = null;    // a JS dialog waiting for an answer
   url = 'about:blank'; title = '';
@@ -53,7 +56,10 @@ export class Tab {
   async init() {
     this.#on('Page.javascriptDialogOpening', (p) => this.#onDialog(p));
     this.#on('Page.javascriptDialogClosed', () => { this.dialog = null; });
-    this.#on('Page.screencastFrame', (f) => this.#onFrame?.(f));
+    this.#on('Page.screencastFrame', (f) => {
+      this.#send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
+      for (const sink of this.frameSinks) sink(f);
+    });
     // Auto-attach to out-of-process iframes so cross-origin frames can be read and driven through their own session.
     this.#on('Target.attachedToTarget', (p) => this.#attachChild(p));
     this.#on('Target.detachedFromTarget', (p) => { for (const [f, s] of this.#oopif) if (s === p.sessionId) this.#oopif.delete(f); });
@@ -69,6 +75,21 @@ export class Tab {
   // The seam other modules build on: raw protocol access scoped to this one tab.
   send(method, params, timeoutMs) { return this.#send(method, params, timeoutMs); }
   on(event, fn) { this.#on(event, fn); }
+  /** Run `body` (a function body; `this` is the element, `args` the arguments) on a ref or CSS target in the page. */
+  async onElement(target, body, args = []) { const { objectId, session } = await this.#resolve(target); return this.#inPage(objectId, body, args, session); }
+
+  /** Cancel Chrome's own copy of a download this tab started (the guid comes from this tab's downloadWillBegin). */
+  async cancelDownload(guid) {
+    const { browserContextId } = (await this.#cdp.send('Target.getTargetInfo', { targetId: this.targetId })).targetInfo;
+    await this.#cdp.send('Browser.cancelDownload', { guid, browserContextId });
+  }
+
+  /** Emulated device metrics ({ width, height, mobile, deviceScaleFactor }) or null for the real device. Remembered,
+   *  so a full-page screenshot, which has to resize the tab, puts them back afterwards. */
+  async setViewport(metrics) {
+    this.viewport = metrics;
+    await (metrics ? this.#send('Emulation.setDeviceMetricsOverride', metrics) : this.#send('Emulation.clearDeviceMetricsOverride'));
+  }
 
   async #attachChild({ sessionId, targetInfo }) {
     if (!targetInfo || (targetInfo.type !== 'iframe' && targetInfo.type !== 'page')) return;
@@ -78,6 +99,7 @@ export class Tab {
 
   dispose(reason) {
     this.gone ||= reason;
+    this.recorder?.discard();
     for (const [ev, fn] of this.#listeners) this.#cdp.off(ev, fn);
     this.#listeners = [];
   }
@@ -164,6 +186,7 @@ export class Tab {
       } catch {}
     }));
     await this.refreshInfo();
+    this.#snapUrl = this.url;
     // changes: only lines that are new since this tab's previous snapshot, so an agent sees what an action did.
     let shown = lines, note = '';
     if (changes && this.#lastSnapshot) {
@@ -243,18 +266,25 @@ export class Tab {
 
   async screenshot({ fullPage = false } = {}) {
     this.#noDialog();
+    // While recording, the screencast already keeps the tab painted, so a plain capture works and must not restart it.
+    if (this.recorder?.live) {
+      if (fullPage) throw new Err('bad_args', 'A full-page screenshot would resize the tab mid-recording. Stop the recording first.');
+      return (await this.#send('Page.captureScreenshot', { format: 'png' })).data;
+    }
     // Page.captureScreenshot stalls on tabs that are not being painted, which is every background tab (measured:
     // 15 s timeouts). A screencast makes Chrome produce frames for the tab regardless, in ~50 ms, even 8 at once.
-    let resized = false;
+    let resized = false, latest = null, wake = () => {};
+    const sink = (f) => { latest = f; wake(); };
     try {
       if (fullPage) {
+        // Keep the emulated device (width, mobile, pixel ratio) and only make the tab as tall as the page.
         const { cssContentSize: s, cssLayoutViewport: v } = await this.#send('Page.getLayoutMetrics');
-        await this.#send('Emulation.setDeviceMetricsOverride', { width: Math.ceil(v.clientWidth), height: Math.min(Math.ceil(s.height), 8000), deviceScaleFactor: 0, mobile: false });
+        const base = this.viewport || { width: Math.ceil(v.clientWidth), deviceScaleFactor: 0, mobile: false };
+        await this.#send('Emulation.setDeviceMetricsOverride', { ...base, height: Math.min(Math.ceil(s.height), 8000) });
         resized = true;
         await sleep(150);
       }
-      let latest = null, wake = () => {};
-      this.#onFrame = (f) => { latest = f; this.#send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {}); wake(); };
+      this.frameSinks.add(sink);
       await this.#send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
       const deadline = Date.now() + 10000;
       while (!latest && Date.now() < deadline) await new Promise((r) => { wake = r; setTimeout(r, 200); });
@@ -263,9 +293,9 @@ export class Tab {
       await sleep(200);
       return latest.data;
     } finally {
-      this.#onFrame = null;
+      this.frameSinks.delete(sink);
       await this.#send('Page.stopScreencast').catch(() => {});
-      if (resized) await this.#send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+      if (resized) await this.setViewport(this.viewport).catch(() => {});
     }
   }
 
@@ -275,10 +305,16 @@ export class Tab {
   async #resolve(target) {
     this.#noDialog();
     if (/^e\d+$/.test(target)) {
+      // Nothing has been done when a ref is stale. Saying the page moved on by itself keeps an agent from assuming it did.
+      const stale = (what) => new Err('stale_ref', `${target} ${what}${this.#snapUrl && this.url !== this.#snapUrl ? `; the page has moved on by itself since your snapshot (now ${this.url.slice(0, 150)})` : ''}. Nothing was done. Take a new snapshot.`);
       const ref = this.#refs.get(target);
-      if (!ref) throw new Err('stale_ref', `${target} is not a ref from this tab's current page. Take a new snapshot.`);
-      try { return { objectId: (await this.#send('DOM.resolveNode', { backendNodeId: ref.b }, undefined, ref.s)).object.objectId, session: ref.s }; }
-      catch { throw new Err('stale_ref', `${target} no longer exists on the page. Take a new snapshot.`); }
+      if (!ref) throw stale('is not a ref from this tab\'s current page');
+      let objectId;
+      try { objectId = (await this.#send('DOM.resolveNode', { backendNodeId: ref.b }, undefined, ref.s)).object.objectId; }
+      catch (e) { if (e.code === 'tab_gone') throw e; throw stale('no longer exists on the page'); }
+      // A removed element can still be resolved while something holds it; it is just as stale.
+      if (await this.#inPage(objectId, 'return this.isConnected;', [], ref.s) === false) throw stale('has been removed from the page');
+      return { objectId, session: ref.s };
     }
     const r = await this.#send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(target)})` });
     if (r.exceptionDetails) throw new Err('bad_selector', `Invalid CSS selector: ${target}`);
@@ -314,23 +350,41 @@ export class Tab {
     let effective = via;
     if (via === 'mouse' && oopif) effective = 'js';
     else if (!['mouse', 'js', 'keyboard'].includes(via)) throw new Err('bad_args', 'via must be "mouse", "js" or "keyboard".');
-    const load = this.#once('Page.frameStartedLoading', 250);
-    if (effective === 'mouse') {
-      const { x, y } = await this.#point(objectId, true);
-      await this.#mouse('mouseMoved', x, y);
-      for (let n = 1; n <= (double ? 2 : 1); n++) {
-        await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: n });
-        await this.#orDialog(this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: n }));
+    return this.#act(`clicked ${target}${effective === 'mouse' ? '' : ` via ${effective}`}${oopif && via === 'mouse' ? ' (cross-origin iframe)' : ''}`, async (sent) => {
+      if (effective === 'mouse') {
+        const { x, y } = await this.#point(objectId, true);
+        await this.#mouse('mouseMoved', x, y);
+        for (let n = 1; n <= (double ? 2 : 1); n++) {
+          await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: n });
+          sent();
+          await this.#orDialog(this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: n }));
+        }
+      } else if (effective === 'js') {
+        sent();
+        await this.#inPage(objectId, 'this.click();', [], session);
+      } else {
+        const focused = await this.#inPage(objectId, 'this.focus(); return document.activeElement === this;', [], session);
+        if (focused === false) throw new Err('not_focusable', `${target} cannot take keyboard focus, so it cannot be activated by keyboard. Try via:"js".`);
+        sent();
+        await this.#key('Enter');
       }
-    } else if (effective === 'js') {
-      await this.#inPage(objectId, 'this.click();', [], session);
-    } else {
-      const focused = await this.#inPage(objectId, 'this.focus(); return document.activeElement === this;', [], session);
-      if (focused === false) throw new Err('not_focusable', `${target} cannot take keyboard focus, so it cannot be activated by keyboard. Try via:"js".`);
-      await this.#key('Enter');
+    });
+  }
+
+  /** Perform an input action, then wait for what it set off. `act(sent)` calls sent() once the input has reached the
+   *  page. If the tab closes after that (a sign-in popup closing itself on click), the action happened: it is reported
+   *  as done, never as an error an agent might answer by doing it again. */
+  async #act(msg, act) {
+    const load = this.#once('Page.frameStartedLoading', 250);
+    let sent = false;
+    try {
+      await act(() => { sent = true; });
+      await this.#afterAction(load);
+      return await this.#after(msg);
+    } catch (e) {
+      if (sent && (e.code === 'tab_gone' || this.gone)) return `${msg}\nThe tab then closed; for a popup such as a sign-in window that is expected. Continue in your other tab (tab_select).`;
+      throw e;
     }
-    await this.#afterAction(load);
-    return this.#after(`clicked ${target}${effective === 'mouse' ? '' : ` via ${effective}`}${oopif && via === 'mouse' ? ' (cross-origin iframe)' : ''}`);
   }
   /** If the action started a page load, wait for it, so the next command does not read a half-loaded page.
    *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too. */
@@ -460,10 +514,7 @@ export class Tab {
     const key = parts.pop();
     let modifiers = 0;
     for (const m of parts) { if (!MODS[m]) throw new Err('bad_key', `Unknown modifier ${m}`); modifiers |= MODS[m]; }
-    const load = this.#once('Page.frameStartedLoading', 250);
-    await this.#key(key, modifiers);
-    await this.#afterAction(load);
-    return this.#after(`pressed ${combo}`);
+    return this.#act(`pressed ${combo}`, async (sent) => { sent(); await this.#key(key, modifiers); });
   }
 
   async #key(key, modifiers = 0) {

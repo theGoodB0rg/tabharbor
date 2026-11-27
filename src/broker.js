@@ -4,10 +4,10 @@
 // another task is using unless told to steal it. Isolation here prevents collisions; it is not a prison.
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { Browser, IsolatedBrowser, reapIsolated } from './browser.js';
+import { Browser, IsolatedBrowser, reapIsolated, sweepStaleIsolated } from './browser.js';
 import { Tab } from './tab.js';
 import { Err } from './errors.js';
-import { AUDIT_FILE, HOME, JOURNAL_FILE } from './config.js';
+import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
 import { Audit } from './audit.js';
 import { checkUrl, parseHeader } from './policy.js';
 
@@ -18,10 +18,12 @@ export class Broker {
   #hooked = new WeakSet();     // Cdp connections that already have listeners
   #orphans = {};               // browser name -> targetIds left behind by a previous daemon
   #isolated = null;
+  #ended = new Map();          // leaseId -> { task, reason, at }: recent leases, so a late call learns why its lease is gone
   #timer;
 
   constructor(cfg, log = () => {}) {
-    this.cfg = cfg; this.log = log;
+    this.cfg = withDefaults(cfg); this.log = log;
+    cfg = this.cfg;
     this.audit = new Audit(AUDIT_FILE);
     for (const [name, b] of Object.entries(cfg.browsers)) this.#browsers.set(name, new Browser(name, b, cfg));
     this.#recover();
@@ -36,9 +38,12 @@ export class Broker {
     if (name !== 'isolated' && !this.#browsers.has(name)) {
       throw new Err('unknown_browser', `No browser "${name}". Available: ${[...this.#browsers.keys(), 'isolated'].join(', ')}`);
     }
+    // The agent may ask for a longer idle timeout, but never past the user's ceiling, and no lease outlives maxLeaseHours.
+    const asked = Number(ttlMinutes) > 0 ? Number(ttlMinutes) : this.cfg.leaseTtlMinutes;
+    const ttlMin = Math.min(asked, this.cfg.maxLeaseTtlMinutes);
     const lease = {
       id: randomBytes(9).toString('base64url'), task: task.slice(0, 80), browser: name, connId, ownerPid: Number(ownerPid) || null,
-      ttlMs: (Number(ttlMinutes) || this.cfg.leaseTtlMinutes) * 60000, created: Date.now(), used: Date.now(),
+      ttlMs: ttlMin * 60000, ttlCapped: asked > ttlMin, created: Date.now(), used: Date.now(), endsAt: Date.now() + this.cfg.maxLeaseHours * 3600000,
       tabs: new Map(), current: null, seq: 0, notes: [], contextId: null, busy: 0, profile: null, profileLabel: null,
       // Optional per-task scope: confine to these hosts, cap request rate, tag every request with a header.
       allowed: Array.isArray(allowedSites) ? allowedSites.map((s) => String(s).toLowerCase()) : null,
@@ -68,6 +73,8 @@ export class Broker {
     const lease = this.leases.get(leaseId);
     if (!lease) return false;
     this.leases.delete(leaseId);       // first, so nothing new can start on it
+    this.#ended.set(leaseId, { task: lease.task, reason, at: Date.now() });
+    if (this.#ended.size > 200) this.#ended.delete(this.#ended.keys().next().value);
     const browser = this.#browserOf(lease);
     const cdp = browser?.cdp;
     for (const [name, tab] of lease.tabs) {
@@ -92,14 +99,19 @@ export class Broker {
   lease(leaseId, connId) {
     if (leaseId) {
       const l = this.leases.get(leaseId);
-      if (!l) throw new Err('no_lease', `Lease ${leaseId} does not exist. It was released, expired after inactivity, or its client disconnected. Acquire a new one.`);
-      return l;
+      if (l) return l;
+      const e = this.#ended.get(leaseId);
+      throw new Err('no_lease', e ? `Lease for task "${e.task}" ended at ${new Date(e.at).toTimeString().slice(0, 8)}: ${e.reason}. Its tabs are closed. Acquire a new lease.`
+        : `Lease ${leaseId} does not exist. Acquire a new one.`);
     }
     // Leaving the lease out is only allowed when it cannot be ambiguous.
     const mine = connId === null ? [] : [...this.leases.values()].filter((l) => l.connId === connId);
     if (mine.length === 1) return mine[0];
     throw new Err(mine.length ? 'ambiguous_lease' : 'no_lease', mine.length ? `This client holds ${mine.length} leases; pass "lease" explicitly.` : 'No lease. Call acquire first.');
   }
+
+  /** The task name of a lease that has ended, so calls made on it afterwards are still attributed in the audit log. */
+  endedTask(leaseId) { return this.#ended.get(leaseId)?.task; }
 
   // ---- tabs -------------------------------------------------------------------------------------------------
   async openTab(lease, url) {
@@ -185,9 +197,11 @@ export class Broker {
     if (lease.browser === 'isolated') throw new Err('bad_args', 'An isolated lease has no shared browser tabs to look at.');
     const cdp = await this.#connection(lease);
     const { targetInfos } = await cdp.send('Target.getTargets');
-    return targetInfos.filter((t) => t.type === 'page' && /^(https?|file|about|chrome|chrome-extension):/.test(t.url)).map((t) => {
+    const pages = targetInfos.filter((t) => t.type === 'page' && /^(https?|file|about|chrome|chrome-extension):/.test(t.url));
+    const profileOf = await this.#browserOf(lease).profileNamer(cdp, pages.map((t) => t.browserContextId));
+    return pages.map((t) => {
       const own = this.#owned.get(t.targetId);
-      return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: this.#browserOf(lease).profileName(cdp, t.browserContextId),
+      return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: profileOf(t.browserContextId),
         holder: !own ? null : own.lease === lease ? `you (${own.name})` : `task "${own.lease.task}"`, mine: own?.lease === lease, own };
     });
   }
@@ -288,10 +302,15 @@ export class Broker {
       own.lease.notes.push(`Tab ${own.name} is gone: ${reason}.`);
       this.#journal();
     };
-    cdp.on('Target.targetDestroyed', ({ targetId }) => lost(targetId, 'it was closed outside this task'));
+    const CLOSED = 'it was closed (by the page itself, e.g. a sign-in popup finishing, or outside this task)';
+    cdp.on('Target.targetDestroyed', ({ targetId }) => lost(targetId, CLOSED));
     cdp.on('Target.targetCrashed', ({ targetId }) => lost(targetId, 'the page crashed'));
-    cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
-      for (const [targetId, own] of this.#owned) if (own.lease.tabs.get(own.name)?.sessionId === sessionId) return lost(targetId, 'the browser detached it');
+    // Chrome detaches a session just before it destroys a closing tab, so detaching usually means it closed.
+    cdp.on('Target.detachedFromTarget', ({ sessionId, targetId }) => {
+      for (const [id, own] of this.#owned) if (own.lease.tabs.get(own.name)?.sessionId === sessionId) {
+        const exists = cdp.send('Target.getTargetInfo', { targetId: targetId || id }, undefined, 3000).then(() => true, () => false);
+        return exists.then((alive) => lost(id, alive ? 'the browser detached it' : CLOSED));
+      }
     });
     cdp.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
       if (this.#claimMarked(t)) return;
@@ -321,12 +340,22 @@ export class Broker {
     for (const l of [...this.leases.values()]) {
       if (l.busy) { l.used = now; continue; }
       if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
+      else if (now > l.endsAt) this.release(l.id, `reached the maximum lease length of ${this.cfg.maxLeaseHours} h`).catch(() => {});
       else if (l.ownerPid && !pidAlive(l.ownerPid)) this.release(l.id, `owner process ${l.ownerPid} exited`).catch(() => {});
+    }
+    // Optionally let go of a shared browser nobody is using, so no debugging connection stays open in between tasks.
+    if (!(this.cfg.disconnectIdleMinutes > 0)) return;
+    const inUse = new Set([...this.leases.values()].map((l) => l.browser));
+    for (const b of this.#browsers.values()) {
+      if (inUse.has(b.name) || !b.cdp) { b.idleSince = null; continue; }
+      b.idleSince ??= now;
+      if (now - b.idleSince > this.cfg.disconnectIdleMinutes * 60000) { this.log(`disconnecting idle browser "${b.name}"`); b.disconnect(); b.idleSince = null; }
     }
   }
 
   /** Tabs and isolated browsers a previous daemon was holding when it died are written down; finish the job. */
   #recover() {
+    sweepStaleIsolated();
     let j; try { j = JSON.parse(fs.readFileSync(JOURNAL_FILE, 'utf8')); } catch { return; }
     this.#orphans = j.tabs || {};
     for (const dir of j.isolatedDirs || []) reapIsolated(dir).catch(() => {});
@@ -370,7 +399,8 @@ export class Broker {
       browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => ({ name: b.name, connected: !!b.cdp && !b.cdp.closed })),
       leases: [...this.leases.values()].map((l) => ({
         id: l.id.slice(0, 4) + '…', task: l.task, browser: l.browser + (l.profileLabel ? ` / ${l.profileLabel}` : ''), tabs: [...l.tabs].map(([name, t]) => ({ name, url: t.url })),
-        idleSeconds: Math.round((now - l.used) / 1000), expiresInSeconds: Math.round((l.ttlMs - (now - l.used)) / 1000), bound: l.connId !== null ? 'client' : l.ownerPid ? `pid ${l.ownerPid}` : 'ttl only',
+        ageSeconds: Math.round((now - l.created) / 1000), idleSeconds: Math.round((now - l.used) / 1000),
+        expiresInSeconds: Math.round(Math.min(l.ttlMs - (now - l.used), l.endsAt - now) / 1000), bound: l.connId !== null ? 'client' : l.ownerPid ? `pid ${l.ownerPid}` : 'ttl only',
       })),
     };
   }

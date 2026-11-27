@@ -8,7 +8,7 @@ const kb = (n) => (n === undefined ? '-' : n < 1024 ? `${n}B` : `${(n / 1024).to
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + `… (${s.length - n} more chars)` : s);
 
 export class DevTools {
-  #tab; #console = []; #requests = []; #byId = new Map(); #seq = 0; #scripts = [];
+  #tab; #console = []; #requests = []; #byId = new Map(); #seq = 0; #scripts = []; #downloads = [];
 
   constructor(tab) { this.#tab = tab; }
 
@@ -31,7 +31,20 @@ export class DevTools {
     t.on('Network.responseReceived', (p) => { const r = this.#byId.get(p.requestId); if (r) Object.assign(r, { status: p.response.status, mime: p.response.mimeType, responseHeaders: p.response.headers }); });
     t.on('Network.loadingFinished', (p) => { const r = this.#byId.get(p.requestId); if (r) r.size = p.encodedDataLength; });
     t.on('Network.loadingFailed', (p) => { const r = this.#byId.get(p.requestId); if (r) r.failed = p.canceled ? 'canceled' : p.errorText; });
+    t.on('Page.downloadWillBegin', (p) => { this.#downloads.push({ url: p.url, guid: p.guid }); if (this.#downloads.length > 50) this.#downloads.shift(); });
     await Promise.all(['Runtime.enable', 'Log.enable', 'Network.enable'].map((m) => t.send(m).catch(() => {})));
+  }
+
+  /** A position in this tab's history, to ask afterwards what happened since. */
+  mark() { return { req: this.#seq, dl: this.#downloads.at(-1) }; }
+  /** A download this tab started after `mark`: one Chrome announced ({ url, guid }), else a response sent as an
+   *  attachment ({ url }). Null if there is none yet. */
+  downloadSince(m) {
+    const i = this.#downloads.lastIndexOf(m.dl);
+    if (this.#downloads[i + 1]) return this.#downloads[i + 1];
+    const r = this.#requests.find((x) => Number(x.id.slice(1)) > m.req
+      && Object.entries(x.responseHeaders || {}).some(([k, v]) => k.toLowerCase() === 'content-disposition' && /attachment/i.test(v)));
+    return r ? { url: r.url } : null;
   }
 
   console({ level, filter, limit = 50, clear } = {}) {

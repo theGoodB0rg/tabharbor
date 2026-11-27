@@ -1,12 +1,13 @@
 // The single definition of what an agent can do. The MCP server and the CLI are both generated from this table,
 // so the two interfaces cannot drift apart.
 import fs from 'node:fs';
-import path from 'node:path';
 import { Err } from './errors.js';
-import { checkArgs, checkScope, checkUrl, rateWait } from './policy.js';
-import { Audit } from './audit.js';
+import { checkArgs, checkScope, checkUrl, outputPath, rateWait } from './policy.js';
+import { Audit, imageTokens } from './audit.js';
 import { toText } from './format.js';
 import * as extras from './extras.js';
+import { download } from './download.js';
+import { record } from './record.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 
 const S = { type: 'string' }, N = { type: 'number' }, B = { type: 'boolean' };
@@ -18,7 +19,7 @@ const TARGET = { ...S, description: 'Snapshot ref (e12) or CSS selector.' };
 export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
-    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to every request, as "Name: value" (e.g. a program-required identifier).' } } },
+    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15, capped by the machine\'s config).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to every request, as "Name: value" (e.g. a program-required identifier).' } } },
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it.', params: {},
     run: async (broker, lease) => { await broker.release(lease.id); return 'released; all tabs of this lease are closed'; } },
 
@@ -74,10 +75,9 @@ export const TOOLS = [
     run: async (t, p) => {
       const data = await t.screenshot(p);
       if (!p.path) return { text: 'screenshot', image: data };
-      if (!path.isAbsolute(p.path)) throw new Err('bad_args', 'screenshot path must be absolute.');
-      fs.mkdirSync(path.dirname(p.path), { recursive: true });
-      fs.writeFileSync(p.path, Buffer.from(data, 'base64'));
-      return `saved ${p.path}`;
+      const out = outputPath(p.path, 'screenshot path');
+      fs.writeFileSync(out, Buffer.from(data, 'base64'));
+      return `saved ${out}`;
     } },
   { name: 'upload', on: 'tab', args: ['target', 'files'], required: ['target', 'files'], description: 'Attach local files to a file input.', params: { target: TARGET, files: { type: 'array', items: S, description: 'Absolute file paths.' } },
     run: (t, p) => t.upload(p.target, [].concat(p.files)) },
@@ -91,6 +91,8 @@ export const TOOLS = [
   { name: 'timezone', on: 'tab', args: ['timezone'], description: 'Override the tab\'s timezone (IANA id, e.g. "Asia/Tokyo").', params: { timezone: S }, run: (t, p) => extras.timezone(t, p) },
   { name: 'offline', on: 'tab', description: 'Put the tab offline (or back online with offline:false).', params: { offline: B }, run: (t, p) => extras.offline(t, p) },
   { name: 'pdf', on: 'tab', args: ['path'], description: 'Print the page to a PDF file (absolute path).', params: { path: S, landscape: B }, run: (t, p) => extras.pdf(t, p) },
+  { name: 'record', on: 'tab', args: ['action', 'path'], required: ['action'], description: 'Record a video of the tab: action "start", act on the page, then "stop" with an absolute path ending .mp4, .webm or .gif ("cancel" discards). Needs ffmpeg.',
+    params: { action: { ...S, enum: ['start', 'stop', 'cancel'] }, path: S, maxSeconds: { ...N, description: 'Stop capturing after this long (default 300).' } }, run: (t, p, cfg) => record(t, p, cfg) },
 
   // net pack: work with requests, responses and cookies directly (also the foundation for authorized testing).
   { name: 'request', on: 'tab', args: ['url'], required: ['url'], description: 'Send an HTTP request from the page, carrying its logged-in session (the standard way to call the site\'s own API). Cross-origin targets follow the browser\'s CORS rules. Returns status, headers and body.',
@@ -99,6 +101,8 @@ export const TOOLS = [
     params: { url: { ...S, description: 'URL substring to match.' }, block: { ...B, description: 'Fail matching requests.' }, status: { ...N, description: 'Respond with this status instead.' }, body: { ...S, description: 'Respond with this body.' }, contentType: S, remove: B }, run: (t, p) => extras.route(t, p) },
   { name: 'cookies', on: 'tab', description: 'Read, set or delete cookies for this tab. Values are hidden unless the config allows showing them.',
     params: { action: { ...S, enum: ['get', 'set', 'delete'], description: 'Default get.' }, name: S, value: S, url: S, domain: S, path: S }, run: (t, p, cfg) => extras.cookies(t, p, cfg) },
+  { name: 'download', on: 'tab', args: ['path'], required: ['path'], description: 'Save a file with the tab\'s login to path (an absolute file, or a folder to keep the server\'s file name). Give url, or a target: a link/image is fetched directly, anything else is clicked and the download it starts is caught.',
+    params: { path: S, url: S, target: TARGET, timeoutMs: { ...N, description: 'How long to wait for a clicked target to start a download (default 15000).' } }, run: (t, p, cfg, lease) => download(t, p, cfg, lease) },
 ];
 
 // Packs decide what an MCP client is shown up front. Tool definitions cost context in every agent session, so only
@@ -109,8 +113,8 @@ export const PACKS = {
   page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
   share: ['tabs_all', 'tab_take', 'activity'],
-  device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf'],
-  net: ['request', 'route', 'cookies'],
+  device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf', 'record'],
+  net: ['request', 'route', 'cookies', 'download'],
 };
 
 for (const t of TOOLS) {
@@ -123,7 +127,7 @@ export const TOOL = new Map(TOOLS.map((t) => [t.name, t]));
 
 // What goes into the shared activity log. Only actions that change something, and never what was typed:
 // other agents need to know that a form was filled, not the password that went into it.
-const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval']);
+const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval', 'record']);
 const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot', 'request', 'cookies']);
 // Tools that reach the network under their own URL, so scope and rate limits apply to them.
 const NETWORKING = new Set(['navigate', 'tab_open', 'reload', 'request', 'tab_take']);
@@ -138,17 +142,20 @@ function describe(name, p, tab) {
 /** Run one tool call for a client connection and write it to the audit log, whatever the outcome. Returns { text, image? }. */
 export async function dispatch(broker, connId, name, params = {}) {
   const seen = {}, started = Date.now();
-  let error, result;
+  let error, msg, result;
   try { return result = await execute(broker, connId, name, params, seen); }
-  catch (e) { error = e.code || 'internal'; throw e; }
+  catch (e) { error = e.code || 'internal'; msg = Audit.message(e); throw e; }
   finally {
-    // A call refused before it reached its lease (bad arguments, blocked URL) is still attributed to who made it.
+    // A call refused before it reached its lease (bad arguments, blocked URL, a lease that already ended) is still
+    // attributed to the task that made it.
     let l = seen.lease;
     if (!l) try { l = broker.lease(params.lease, connId); } catch {}
-    // Output size is recorded so efficiency can be measured over time (tabharbor stats). ~4 chars per token.
-    const outChars = (result?.text?.length || 0) + (result?.image ? result.image.length : 0);
-    broker.audit.write({ task: l?.task, lease: l?.id.slice(0, 4), browser: l?.browser, tool: name, args: Audit.args(params, seen.tab?.secretInput),
-      tab: seen.tabName, url: seen.url, ok: !error, error, ms: Date.now() - started, outTokens: Math.ceil(outChars / 4), img: result?.image ? 1 : undefined });
+    // Output size is recorded so efficiency can be measured over time (tabharbor stats): ~4 chars per text token,
+    // and an image at what it costs a model to look at, not the length of its base64.
+    const imgTokens = result?.image ? imageTokens(result.image) : undefined;
+    broker.audit.write({ task: l?.task ?? broker.endedTask(params.lease), lease: (l?.id ?? params.lease)?.slice(0, 4), browser: l?.browser, tool: name,
+      args: Audit.args(params, seen.tab?.secretInput), tab: seen.tabName, url: seen.url, ok: !error, error, msg, ms: Date.now() - started,
+      outTokens: Math.ceil((result?.text?.length || 0) / 4) + (imgTokens || 0), img: imgTokens === undefined ? undefined : 1, imgTokens });
   }
 }
 
@@ -160,7 +167,8 @@ async function execute(broker, connId, name, params, seen) {
   if (params.url && (name === 'navigate' || name === 'tab_open')) checkUrl(broker.cfg, params.url);
   if (name === 'acquire') {
     const l = seen.lease = await broker.acquire(params, params.ownerPid || params.detached ? null : connId);
-    return { text: `lease ${l.id}\nbrowser: ${l.browser}\n${l.profileLabel ? `profile: ${l.profileLabel}\n` : ''}It owns only the tabs it opens. Idle leases are reclaimed after ${Math.round(l.ttlMs / 60000)} min. Open a tab with tab_open, and call release when finished.`, lease: l.id };
+    const ttl = `${Math.round(l.ttlMs / 60000)} min${l.ttlCapped ? ` (the most this machine allows; you asked for ${params.ttlMinutes})` : ''}`;
+    return { text: `lease ${l.id}\nbrowser: ${l.browser}\n${l.profileLabel ? `profile: ${l.profileLabel}\n` : ''}It owns only the tabs it opens. It is reclaimed after ${ttl} idle, and ends ${broker.cfg.maxLeaseHours} h after it began in any case. Open a tab with tab_open, and call release as soon as you are finished.`, lease: l.id };
   }
   if (name === 'report_problem') {
     try { seen.lease = broker.lease(params.lease, connId); } catch {}
@@ -185,7 +193,7 @@ async function execute(broker, connId, name, params, seen) {
       seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false;
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
       if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
-      out = await tab.run(() => tool.run(tab, params, broker.cfg));
+      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease));
     }
     const res = typeof out === 'string' ? { text: out } : out;
     if (!READ_ONLY.has(name)) broker.record(lease, describe(name, params, tab));
