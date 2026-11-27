@@ -1,0 +1,387 @@
+// Leases and tab ownership. A lease is a task's temporary claim, and a tab is held by at most one lease at a time.
+// Every ordinary operation resolves tab names inside the caller's lease, so one task cannot reach another's tabs or
+// the human's by mistake. The only way across that line is adoptTab, which is explicit, named, and refuses a tab
+// another task is using unless told to steal it. Isolation here prevents collisions; it is not a prison.
+import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { Browser, IsolatedBrowser, reapIsolated } from './browser.js';
+import { Tab } from './tab.js';
+import { Err } from './errors.js';
+import { AUDIT_FILE, HOME, JOURNAL_FILE } from './config.js';
+import { Audit } from './audit.js';
+import { checkUrl } from './policy.js';
+
+export class Broker {
+  leases = new Map();          // leaseId -> lease
+  #owned = new Map();          // targetId -> { lease, name }
+  #browsers = new Map();       // name -> Browser
+  #hooked = new WeakSet();     // Cdp connections that already have listeners
+  #orphans = {};               // browser name -> targetIds left behind by a previous daemon
+  #isolated = null;
+  #timer;
+
+  constructor(cfg, log = () => {}) {
+    this.cfg = cfg; this.log = log;
+    this.audit = new Audit(AUDIT_FILE);
+    for (const [name, b] of Object.entries(cfg.browsers)) this.#browsers.set(name, new Browser(name, b, cfg));
+    this.#recover();
+    this.#timer = setInterval(() => this.#reap(), 5000);
+    this.#timer.unref();
+  }
+
+  // ---- leases -----------------------------------------------------------------------------------------------
+  async acquire({ task, browser, profile, ttlMinutes, ownerPid } = {}, connId = null) {
+    if (!task || typeof task !== 'string') throw new Err('bad_args', 'acquire needs a short task name.');
+    const name = browser || this.cfg.defaultBrowser;
+    if (name !== 'isolated' && !this.#browsers.has(name)) {
+      throw new Err('unknown_browser', `No browser "${name}". Available: ${[...this.#browsers.keys(), 'isolated'].join(', ')}`);
+    }
+    const lease = {
+      id: randomBytes(9).toString('base64url'), task: task.slice(0, 80), browser: name, connId, ownerPid: Number(ownerPid) || null,
+      ttlMs: (Number(ttlMinutes) || this.cfg.leaseTtlMinutes) * 60000, created: Date.now(), used: Date.now(),
+      tabs: new Map(), current: null, seq: 0, notes: [], contextId: null, busy: 0, profile: null, profileLabel: null,
+    };
+    this.leases.set(lease.id, lease);
+    try {   // fail now, explicitly, rather than on the first real command
+      await this.#connection(lease);
+      const b = this.#browserOf(lease);
+      const known = lease.browser !== 'isolated' && b.cfg.userDataDir ? b.profiles() : [];
+      if (profile && !known.length) throw new Err('bad_args', 'A profile can only be chosen for a browser configured with a userDataDir.');
+      // With several profiles open in one Chrome, a new tab lands in whichever profile was used last. So every
+      // lease is pinned to one profile: the one asked for, else the browser's configured one, else Default.
+      if (profile || known.length > 1) {
+        lease.profile = profile ? b.resolveProfile(profile) : (known.find((p) => p.folder === (b.cfg.profileDirectory || 'Default')) || known[0]).folder;
+        lease.profileLabel = known.find((p) => p.folder === lease.profile).name;
+      }
+    }
+    catch (e) { this.leases.delete(lease.id); await this.#maybeStopIsolated(); throw e; }
+    this.log(`acquire ${lease.id} task="${lease.task}" browser=${name}`);
+    this.audit.write({ event: 'lease acquired', task: lease.task, lease: lease.id.slice(0, 4), browser: name });
+    return lease;
+  }
+
+  async release(leaseId, reason = 'released') {
+    const lease = this.leases.get(leaseId);
+    if (!lease) return false;
+    this.leases.delete(leaseId);       // first, so nothing new can start on it
+    const browser = this.#browserOf(lease);
+    const cdp = browser?.cdp;
+    for (const [name, tab] of lease.tabs) {
+      tab.dispose(`lease ${reason}`);
+      this.#owned.delete(tab.targetId);
+      await this.#letGo(cdp, tab);
+      lease.tabs.delete(name);
+    }
+    if (lease.contextId && cdp && !cdp.closed) await cdp.send('Target.disposeBrowserContext', { browserContextId: lease.contextId }, undefined, 5000).catch(() => {});
+    this.#journal();
+    this.log(`release ${leaseId} task="${lease.task}" (${reason})`);
+    this.audit.write({ event: 'lease ended', reason, task: lease.task, lease: lease.id.slice(0, 4), browser: lease.browser });
+    await this.#maybeStopIsolated();
+    return true;
+  }
+
+  /** A client process went away: everything it was holding is reclaimed. */
+  clientGone(connId) {
+    for (const l of [...this.leases.values()]) if (l.connId === connId) this.release(l.id, 'client disconnected').catch(() => {});
+  }
+
+  lease(leaseId, connId) {
+    if (leaseId) {
+      const l = this.leases.get(leaseId);
+      if (!l) throw new Err('no_lease', `Lease ${leaseId} does not exist. It was released, expired after inactivity, or its client disconnected. Acquire a new one.`);
+      return l;
+    }
+    // Leaving the lease out is only allowed when it cannot be ambiguous.
+    const mine = connId === null ? [] : [...this.leases.values()].filter((l) => l.connId === connId);
+    if (mine.length === 1) return mine[0];
+    throw new Err(mine.length ? 'ambiguous_lease' : 'no_lease', mine.length ? `This client holds ${mine.length} leases; pass "lease" explicitly.` : 'No lease. Call acquire first.');
+  }
+
+  // ---- tabs -------------------------------------------------------------------------------------------------
+  async openTab(lease, url) {
+    if (lease.tabs.size >= this.cfg.maxTabsPerLease) throw new Err('tab_limit', `This lease already has ${lease.tabs.size} tabs (limit ${this.cfg.maxTabsPerLease}). Close one first.`);
+    const cdp = await this.#connection(lease);
+    const params = { url: 'about:blank', background: true };
+    if (lease.contextId) params.browserContextId = lease.contextId;
+    const targetId = lease.profile ? await this.#openInProfile(cdp, lease, params) : (await cdp.send('Target.createTarget', params)).targetId;
+    const { name, tab } = await this.#adopt(cdp, lease, targetId);
+    lease.current = name;
+    const text = url ? await tab.run(() => tab.navigate(url)) : 'about:blank';
+    return { name, text };
+  }
+
+  /** Open a tab in one specific profile of a Chrome that has several open.
+   *  Fast path: a normal background tab, kept only if it landed in the right profile (it lands in whichever
+   *  profile was used last). Otherwise Chrome's own launcher opens a uniquely marked page in the wanted profile and
+   *  exactly that tab is claimed. Nothing else is touched; if the tab never appears, that is an error. */
+  #expected = new Map();     // marker -> resolve(targetInfo)
+  async #openInProfile(cdp, lease, params) {
+    const b = this.#browserOf(lease);
+    const { targetId } = await cdp.send('Target.createTarget', params);
+    if (await b.profileOfTarget(cdp, targetId).catch(() => null) === lease.profile) return targetId;
+    await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    const marker = `tabharbor-${randomBytes(8).toString('hex')}`;
+    const seen = new Promise((resolve) => this.#expected.set(marker, resolve));
+    try {
+      b.openInProfile(lease.profile, `data:text/html,${marker}`);
+      const info = await Promise.race([seen, new Promise((r) => setTimeout(r, 20000))]);
+      if (!info) throw new Err('profile_unavailable', `Chrome did not open a tab in profile "${lease.profileLabel}" within 20s.`);
+      b.contextMap(cdp).set(info.browserContextId, lease.profile);
+      return info.targetId;
+    } finally { this.#expected.delete(marker); }
+  }
+  #claimMarked(t) {
+    if (t.type !== 'page' || !t.url.startsWith('data:text/html,tabharbor-')) return false;
+    const marker = t.url.slice('data:text/html,'.length), resolve = this.#expected.get(marker);
+    if (resolve) { this.#expected.delete(marker); resolve(t); }
+    return !!resolve;
+  }
+
+  /** @param {boolean} borrowed true for a tab the lease did not create (the human's): it is handed back, never closed. */
+  async #adopt(cdp, lease, targetId, borrowed = false) {
+    const name = `t${++lease.seq}`;
+    this.#owned.set(targetId, { lease, name, borrowed });      // recorded before anything else so it can always be cleaned up
+    this.#journal();
+    try {
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      const tab = new Tab(cdp, targetId, sessionId);
+      tab.borrowed = borrowed;
+      await tab.init();
+      if (!this.leases.has(lease.id)) throw new Err('no_lease', 'The lease was released while the tab was opening.');
+      lease.tabs.set(name, tab);
+      return { name, tab };
+    } catch (e) {
+      this.#owned.delete(targetId); this.#journal();
+      if (!borrowed) cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+      throw e;
+    }
+  }
+
+  /** Give a tab up: close it if this lease created it, otherwise detach and leave it open for its human. */
+  async #letGo(cdp, tab) {
+    if (!cdp || cdp.closed) return;
+    const cmd = tab.borrowed ? ['Target.detachFromTarget', { sessionId: tab.sessionId }] : ['Target.closeTarget', { targetId: tab.targetId }];
+    await cdp.send(...cmd, undefined, 5000).catch(() => {});
+  }
+
+  async closeTab(lease, name) {
+    const tab = this.tab(lease, name);
+    const key = [...lease.tabs].find(([, t]) => t === tab)[0];
+    tab.dispose('closed by its task');
+    lease.tabs.delete(key); this.#owned.delete(tab.targetId); this.#journal();
+    if (lease.current === key) lease.current = [...lease.tabs.keys()].pop() || null;
+    await this.#letGo(this.#browserOf(lease)?.cdp, tab);
+    return tab.borrowed ? `${key} handed back (left open, it was not opened by this task)` : `closed ${key}`;
+  }
+
+  // ---- deliberate exceptions to isolation: seeing and taking over existing tabs ------------------------------
+  /** Every normal tab in this lease's browser, with who holds it. Read-only; it grants no control. */
+  async browserTabs(lease) {
+    if (lease.browser === 'isolated') throw new Err('bad_args', 'An isolated lease has no shared browser tabs to look at.');
+    const cdp = await this.#connection(lease);
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    return targetInfos.filter((t) => t.type === 'page' && /^(https?|file|about|chrome|chrome-extension):/.test(t.url)).map((t) => {
+      const own = this.#owned.get(t.targetId);
+      return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: this.#browserOf(lease).profileName(cdp, t.browserContextId),
+        holder: !own ? null : own.lease === lease ? `you (${own.name})` : `task "${own.lease.task}"`, mine: own?.lease === lease, own };
+    });
+  }
+
+  /** Take over an already-open tab. Free tabs can be taken; a tab another task holds needs steal:true. */
+  async adoptTab(lease, match, steal = false) {
+    if (this.cfg.allowTakeover === false) throw new Err('takeover_disabled', 'Taking over existing tabs is turned off in the configuration on this machine.');
+    const all = await this.browserTabs(lease);
+    const m = String(match).toLowerCase();
+    let hits = all.filter((t) => t.id === m || t.targetId.toLowerCase() === m);
+    if (!hits.length) hits = all.filter((t) => t.url.toLowerCase().includes(m) || t.title.toLowerCase().includes(m));
+    if (!hits.length) throw new Err('not_found', `No open tab matches "${match}". Use tabs_all to see what is open.`);
+    if (hits.length > 1) throw new Err('ambiguous', `"${match}" matches ${hits.length} tabs; use the id instead:\n${hits.map((t) => `  ${t.id}  ${t.title}  ${t.url}`).join('\n')}`);
+    const hit = hits[0];
+    checkUrl(this.cfg, hit.url, 'take over');
+    if (hit.mine) throw new Err('bad_args', `That tab is already yours (${hit.own.name}).`);
+    let borrowed = true;
+    if (hit.own) {
+      if (!steal) throw new Err('tab_held', `That tab is being used by ${hit.holder}. Taking it would interrupt that task. If the user really wants this, repeat with steal:true.`);
+      const { lease: other, name } = hit.own, tab = other.tabs.get(name);
+      borrowed = hit.own.borrowed;
+      this.#owned.delete(hit.targetId);
+      tab?.dispose(`taken over by task "${lease.task}"`);
+      other.tabs.delete(name); (other.gone ||= {})[name] = `taken over by task "${lease.task}"`;
+      if (other.current === name) other.current = null;
+      other.notes.push(`Tab ${name} was taken over by task "${lease.task}".`);
+      if (tab) await this.#browserOf(other)?.cdp?.send('Target.detachFromTarget', { sessionId: tab.sessionId }).catch(() => {});
+    }
+    const { name, tab } = await this.#adopt(await this.#connection(lease), lease, hit.targetId, borrowed);
+    lease.current = name;
+    await tab.refreshInfo();
+    return `took over ${name}: ${tab.title}\n${tab.url}${borrowed ? '\nThis tab was already open, so it will be left open (not closed) when you release.' : ''}`;
+  }
+
+  // ---- shared awareness -------------------------------------------------------------------------------------
+  #events = [];
+  record(lease, text) {
+    this.#events.push({ at: Date.now(), lease: lease.id, task: lease.task, text });
+    if (this.#events.length > 300) this.#events.shift();
+  }
+
+  /** Who else is working in the browser right now and what they recently did. */
+  activity(viewer, limit = 25) {
+    const ago = (t) => { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s}s ago` : `${Math.round(s / 60)}m ago`; };
+    const who = (id, task) => (viewer && id === viewer.id ? `you ("${task}")` : `"${task}"`);
+    const tasks = [...this.leases.values()].map((l) => `${who(l.id, l.task)} on ${l.browser}${l.profileLabel ? ` / ${l.profileLabel}` : ''}, last active ${ago(l.used)}`
+      + ([...l.tabs].map(([n, t]) => `\n    ${n}${t.borrowed ? ' (taken over)' : ''}  ${t.title || ''}  ${t.url}`).join('') || '\n    no tabs'));
+    const events = this.#events.slice(-Math.min(Number(limit) || 25, 300)).map((e) => `  ${ago(e.at).padEnd(8)} ${who(e.lease, e.task)}: ${e.text}`);
+    return `Active tasks (${tasks.length}):\n${tasks.map((t) => '  ' + t).join('\n') || '  none'}\n\nRecent actions:\n${events.join('\n') || '  none'}`;
+  }
+
+  /** Other tasks currently on the same site as this tab; reported once per site so agents can avoid stepping on each other. */
+  sameSite(lease, tab) {
+    let host; try { host = new URL(tab.url).host; } catch { return null; }
+    if (!host || (lease.warned ||= new Set()).has(host)) return null;
+    const others = [...this.leases.values()].filter((l) => l !== lease && [...l.tabs.values()].some((t) => { try { return new URL(t.url).host === host; } catch { return false; } }));
+    if (!others.length) return null;
+    lease.warned.add(host);
+    return `${others.map((l) => `task "${l.task}"`).join(', ')} ${others.length > 1 ? 'are' : 'is'} also working on ${host} in this browser. You share the same login there, so check activity before changing anything they might depend on.`;
+  }
+
+  /** The named tab of this lease, or its current one. A missing tab is an error, never a substitute. */
+  tab(lease, name) {
+    const key = name || lease.current;
+    if (!key) throw new Err('no_tab', 'This lease has no open tab. Use tab_open first.');
+    const tab = lease.tabs.get(key);
+    if (!tab) throw new Err('tab_gone', `Tab ${key} is not open in this lease${lease.gone?.[key] ? ` (${lease.gone[key]})` : ''}. Open tabs: ${[...lease.tabs.keys()].join(', ') || 'none'}.`);
+    return tab;
+  }
+
+  touch(lease) { lease.used = Date.now(); }
+  takeNotes(lease) { const n = lease.notes; lease.notes = []; return n; }
+
+  // ---- browser connections ----------------------------------------------------------------------------------
+  #browserOf(lease) { return lease.browser === 'isolated' ? this.#isolated : this.#browsers.get(lease.browser); }
+
+  async #connection(lease) {
+    let browser = this.#browserOf(lease);
+    if (lease.browser === 'isolated' && !browser) { browser = this.#isolated = new IsolatedBrowser(this.cfg); this.#journal(); }
+    const cdp = await browser.ensure();
+    if (!this.#hooked.has(cdp)) { this.#hooked.add(cdp); this.#hook(browser, cdp); await this.#sweepOrphans(browser, cdp); }
+    if (lease.browser === 'isolated' && !lease.contextId) {
+      lease.contextId = (await cdp.send('Target.createBrowserContext', { disposeOnDetach: true })).browserContextId;
+    }
+    return cdp;
+  }
+
+  #hook(browser, cdp) {
+    const lost = (targetId, reason) => {
+      const own = this.#owned.get(targetId);
+      if (!own) return;
+      this.#owned.delete(targetId);
+      const tab = own.lease.tabs.get(own.name);
+      tab?.dispose(reason);
+      own.lease.tabs.delete(own.name);
+      (own.lease.gone ||= {})[own.name] = reason;
+      if (own.lease.current === own.name) own.lease.current = null;   // deliberately not re-pointed at another tab
+      own.lease.notes.push(`Tab ${own.name} is gone: ${reason}.`);
+      this.#journal();
+    };
+    cdp.on('Target.targetDestroyed', ({ targetId }) => lost(targetId, 'it was closed outside this task'));
+    cdp.on('Target.targetCrashed', ({ targetId }) => lost(targetId, 'the page crashed'));
+    cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
+      for (const [targetId, own] of this.#owned) if (own.lease.tabs.get(own.name)?.sessionId === sessionId) return lost(targetId, 'the browser detached it');
+    });
+    cdp.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
+      if (this.#claimMarked(t)) return;
+      const own = this.#owned.get(t.targetId); const tab = own?.lease.tabs.get(own.name);
+      if (tab) { tab.url = t.url; tab.title = t.title; }
+    });
+    // A tab opened by a page (popup, target=_blank) belongs to the lease that owns the page that opened it.
+    cdp.on('Target.targetCreated', ({ targetInfo: t }) => {
+      if (this.#claimMarked(t) || t.type !== 'page' || this.#owned.has(t.targetId)) return;
+      const opener = t.openerId && this.#owned.get(t.openerId);
+      if (!opener || !this.leases.has(opener.lease.id)) return;
+      this.#adopt(cdp, opener.lease, t.targetId)
+        .then(({ name }) => opener.lease.notes.push(`The page in ${opener.name} opened a new tab: ${name}${t.url ? ` (${t.url})` : ''}. Select it with tab_select to use it.`))
+        .catch((e) => this.log(`adopt popup failed: ${e.message}`));
+    });
+    cdp.on('close', () => {
+      this.log(`browser "${browser.name}" disconnected`);
+      for (const [targetId, own] of [...this.#owned]) if (this.#browserOf(own.lease) === browser) lost(targetId, 'the browser was closed or disconnected');
+      for (const l of this.leases.values()) if (this.#browserOf(l) === browser) l.contextId = null;
+      browser.cdp = null;
+    });
+  }
+
+  // ---- cleanup that does not depend on agents behaving ------------------------------------------------------
+  #reap() {
+    const now = Date.now();
+    for (const l of [...this.leases.values()]) {
+      if (l.busy) { l.used = now; continue; }
+      if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
+      else if (l.ownerPid && !pidAlive(l.ownerPid)) this.release(l.id, `owner process ${l.ownerPid} exited`).catch(() => {});
+    }
+  }
+
+  /** Tabs and isolated browsers a previous daemon was holding when it died are written down; finish the job. */
+  #recover() {
+    let j; try { j = JSON.parse(fs.readFileSync(JOURNAL_FILE, 'utf8')); } catch { return; }
+    this.#orphans = j.tabs || {};
+    for (const dir of j.isolatedDirs || []) reapIsolated(dir).catch(() => {});
+    const n = Object.values(this.#orphans).flat().length;
+    if (n) this.log(`recovered journal: ${n} orphan tab(s) will be closed when their browser is next connected`);
+  }
+
+  async #sweepOrphans(browser, cdp) {
+    const ids = this.#orphans[browser.name];
+    if (!ids?.length) return;
+    delete this.#orphans[browser.name];
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const live = new Set(targetInfos.map((t) => t.targetId));
+    for (const id of ids) if (live.has(id) && !this.#owned.has(id)) { await cdp.send('Target.closeTarget', { targetId: id }).catch(() => {}); this.log(`closed orphan tab ${id} in ${browser.name}`); }
+    this.#journal();
+  }
+
+  #journal() {
+    const tabs = structuredClone(this.#orphans);
+    // Borrowed tabs are the human's: they are never written down as something to close after a crash.
+    for (const [targetId, own] of this.#owned) if (own.lease.browser !== 'isolated' && !own.borrowed) (tabs[own.lease.browser] ||= []).push(targetId);
+    const data = { tabs, isolatedDirs: this.#isolated ? [this.#isolated.cfg.userDataDir] : [] };
+    try {
+      fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(JOURNAL_FILE + '.tmp', JSON.stringify(data), { mode: 0o600 });
+      fs.renameSync(JOURNAL_FILE + '.tmp', JOURNAL_FILE);
+    } catch (e) { this.log(`journal write failed: ${e.message}`); }
+  }
+
+  async #maybeStopIsolated() {
+    if (!this.#isolated || [...this.leases.values()].some((l) => l.browser === 'isolated')) return;
+    const iso = this.#isolated; this.#isolated = null;
+    await iso.destroy();
+    this.#journal();
+  }
+
+  // ---- introspection and shutdown ---------------------------------------------------------------------------
+  status() {
+    const now = Date.now();
+    return {
+      browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => ({ name: b.name, connected: !!b.cdp && !b.cdp.closed })),
+      leases: [...this.leases.values()].map((l) => ({
+        id: l.id.slice(0, 4) + '…', task: l.task, browser: l.browser + (l.profileLabel ? ` / ${l.profileLabel}` : ''), tabs: [...l.tabs].map(([name, t]) => ({ name, url: t.url })),
+        idleSeconds: Math.round((now - l.used) / 1000), expiresInSeconds: Math.round((l.ttlMs - (now - l.used)) / 1000), bound: l.connId !== null ? 'client' : l.ownerPid ? `pid ${l.ownerPid}` : 'ttl only',
+      })),
+    };
+  }
+
+  /** Human override: reclaim leases by id prefix or task name. */
+  async evict(match) {
+    const hit = [...this.leases.values()].filter((l) => l.id.startsWith(match.replace(/…$/, '')) || l.task === match);
+    for (const l of hit) await this.release(l.id, 'evicted by user');
+    return hit.length;
+  }
+
+  async shutdown() {
+    clearInterval(this.#timer);
+    for (const id of [...this.leases.keys()]) await this.release(id, 'daemon stopping');
+    for (const b of this.#browsers.values()) b.disconnect();   // the user's browser itself is left running
+  }
+}
+
+function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }

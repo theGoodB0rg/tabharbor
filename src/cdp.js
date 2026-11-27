@@ -1,0 +1,86 @@
+// One browser-level CDP websocket with flat sessions. No dependencies: uses Node's built-in WebSocket.
+// This is the only file that speaks the wire protocol.
+import { EventEmitter } from 'node:events';
+import { Err } from './errors.js';
+
+export class Cdp extends EventEmitter {
+  #ws; #nextId = 0; #pending = new Map(); #closed = false;
+
+  /** @param {string} wsUrl browser-level endpoint (ws://host:port/devtools/browser[/uuid]) */
+  static connect(wsUrl, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+      const started = Date.now();
+      const ws = new WebSocket(wsUrl);
+      // Chrome's opt-in debugging mode holds a new connection open, unanswered, until the human clicks "Allow".
+      // A refusal is instant; anything slow means the prompt is (or was) waiting on screen.
+      const fail = () => {
+        clearTimeout(timer);
+        reject(Date.now() - started > 1500
+          ? new Err('allow_pending', `Chrome is waiting for its "Allow remote debugging?" prompt to be answered (waited ${Math.round((Date.now() - started) / 1000)}s). Click Allow in the Chrome window, then retry. It is asked once per Chrome run.`)
+          : new Err('browser_unreachable', `Cannot connect to ${wsUrl}`));
+      };
+      const timer = setTimeout(() => { fail(); try { ws.close(); } catch {} }, timeoutMs);
+      ws.onopen = () => { clearTimeout(timer); resolve(new Cdp(ws)); };
+      ws.onerror = fail;
+    });
+  }
+
+  constructor(ws) {
+    super();
+    this.setMaxListeners(0);
+    this.#ws = ws;
+    ws.onmessage = (m) => this.#onMessage(m.data);
+    ws.onclose = () => this.#onClose();
+    ws.onerror = () => {};
+  }
+
+  get closed() { return this.#closed; }
+
+  /** Send a command. `sessionId` scopes it to one attached target. */
+  send(method, params = {}, sessionId, timeoutMs = 30000) {
+    if (this.#closed) return Promise.reject(new Err('browser_disconnected', 'The browser connection is closed.'));
+    const id = ++this.#nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Err('timeout', `${method} did not answer within ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve, reject, timer, method, sessionId });
+      this.#ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+    });
+  }
+
+  close() { try { this.#ws.close(); } catch {} this.#onClose(); }
+
+  #onMessage(data) {
+    let msg; try { msg = JSON.parse(data); } catch { return; }
+    if (msg.id !== undefined) {
+      const p = this.#pending.get(msg.id);
+      if (!p) return;
+      this.#pending.delete(msg.id); clearTimeout(p.timer);
+      if (msg.error) p.reject(new Err('cdp_error', `${p.method}: ${msg.error.message}`));
+      else p.resolve(msg.result);
+      return;
+    }
+    // Events: emitted as (params, sessionId) under the method name; session-scoped listeners filter on sessionId.
+    if (msg.method === 'Target.detachedFromTarget') this.#failSession(msg.params.sessionId);
+    this.emit(msg.method, msg.params, msg.sessionId);
+  }
+
+  // Commands in flight on a session whose target just went away would otherwise wait out their full timeout.
+  #failSession(sessionId) {
+    for (const [id, p] of this.#pending) {
+      if (p.sessionId !== sessionId) continue;
+      this.#pending.delete(id); clearTimeout(p.timer);
+      p.reject(new Err('tab_gone', `The tab was closed while ${p.method} was running.`));
+    }
+  }
+
+  #onClose() {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const p of this.#pending.values()) { clearTimeout(p.timer); p.reject(new Err('browser_disconnected', 'The browser connection closed.')); }
+    this.#pending.clear();
+    this.emit('close');
+  }
+}

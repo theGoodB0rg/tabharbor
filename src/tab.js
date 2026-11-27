@@ -1,0 +1,511 @@
+// Drives exactly one tab through its own CDP session. A Tab can only ever touch the target it was attached to;
+// that is the structural guarantee the rest of the system builds on.
+import { Err } from './errors.js';
+import { DevTools } from './devtools.js';
+import { normalizeUrl } from './policy.js';
+
+const INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'slider',
+  'spinbutton', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'listbox', 'treeitem', 'textarea']);
+const SKIP = new Set(['none', 'generic', 'InlineTextBox', 'LineBreak', 'RootWebArea', 'presentation']);
+const KEYS = {
+  Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab', '\t'], Escape: [27, 'Escape'], Backspace: [8, 'Backspace'], Delete: [46, 'Delete'],
+  Space: [32, 'Space', ' '], ArrowUp: [38, 'ArrowUp'], ArrowDown: [40, 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft'], ArrowRight: [39, 'ArrowRight'],
+  Home: [36, 'Home'], End: [35, 'End'], PageUp: [33, 'PageUp'], PageDown: [34, 'PageDown'],
+};
+const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// In-page helpers, prepended to functions that run inside the page.
+const IN_PAGE = `
+  function cssPath(el) {
+    const parts = [];
+    for (; el && el.nodeType === 1; el = el.parentElement) {
+      if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) { parts.unshift('#' + CSS.escape(el.id)); break; }
+      let s = el.localName;
+      const p = el.parentElement;
+      if (p) { const same = [...p.children].filter((c) => c.localName === el.localName); if (same.length > 1) s += ':nth-of-type(' + (same.indexOf(el) + 1) + ')'; }
+      parts.unshift(s);
+    }
+    return parts.join(' > ');
+  }
+  function brief(el) { return '<' + el.localName + (el.id ? '#' + el.id : '') + (el.classList.length ? '.' + [...el.classList].slice(0, 3).join('.') : '') + '>'; }
+  // What actually receives a click at the element's centre, if it is not the element itself.
+  function coveredBy(el) {
+    if (window !== window.top) return null;
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (!hit) return 'nothing (outside the viewport)';
+    for (let n = hit; n; n = n.parentNode || n.host) if (n === el) return null;
+    for (let n = el; n; n = n.parentNode || n.host) if (n === hit) return null;
+    return brief(hit);
+  }`;
+
+export class Tab {
+  #cdp; #refs = new Map(); #refByNode = new Map(); #nextRef = 0; #queue = Promise.resolve(); #listeners = []; #dialogWaiters = new Set();
+  #refLines = null; #onFrame = null;
+  gone = null;      // null while alive, otherwise the reason string
+  dialog = null;    // a JS dialog waiting for an answer
+  url = 'about:blank'; title = '';
+
+  constructor(cdp, targetId, sessionId) { this.#cdp = cdp; this.targetId = targetId; this.sessionId = sessionId; }
+
+  async init() {
+    this.#on('Page.javascriptDialogOpening', (p) => this.#onDialog(p));
+    this.#on('Page.javascriptDialogClosed', () => { this.dialog = null; });
+    this.#on('Page.screencastFrame', (f) => this.#onFrame?.(f));
+    await this.#send('Page.enable');
+    // Without this a tab that is not the foreground tab of its window ignores clicks and cannot be captured.
+    // It lets every task work in the background without ever taking the human's window focus.
+    await this.#send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    this.dev = new DevTools(this);
+    await this.dev.start();
+  }
+
+  // The seam other modules build on: raw protocol access scoped to this one tab.
+  send(method, params, timeoutMs) { return this.#send(method, params, timeoutMs); }
+  on(event, fn) { this.#on(event, fn); }
+
+  dispose(reason) {
+    this.gone ||= reason;
+    for (const [ev, fn] of this.#listeners) this.#cdp.off(ev, fn);
+    this.#listeners = [];
+  }
+
+  /** Commands on one tab run strictly one at a time; different tabs never wait on each other. */
+  run(fn) {
+    const next = this.#queue.then(() => { this.#alive(); return fn(); });
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  // ---- navigation -------------------------------------------------------------------------------------------
+  async navigate(url, timeoutMs = 30000) {
+    url = normalizeUrl(url);
+    const loaded = this.#once('Page.loadEventFired', timeoutMs);
+    const r = await this.#send('Page.navigate', { url });
+    if (r.errorText && r.errorText !== 'net::ERR_ABORTED') throw new Err('navigation_failed', `${url}: ${r.errorText}`);
+    return this.#settle(loaded);
+  }
+  async history(delta) {
+    const h = await this.#send('Page.getNavigationHistory');
+    const entry = h.entries[h.currentIndex + delta];
+    if (!entry) throw new Err('no_history', delta < 0 ? 'Nothing to go back to.' : 'Nothing to go forward to.');
+    // A page restored from the back/forward cache navigates without firing a load event.
+    const navigated = this.#once('Page.frameNavigated', 10000), loaded = this.#once('Page.loadEventFired', 10000);
+    await this.#send('Page.navigateToHistoryEntry', { entryId: entry.id });
+    await navigated;
+    return this.#settle(Promise.race([loaded, sleep(1500).then(() => true)]));
+  }
+  async reload() {
+    const loaded = this.#once('Page.loadEventFired', 30000);
+    await this.#send('Page.reload');
+    return this.#settle(loaded);
+  }
+  async #settle(loaded) {
+    const done = await loaded;
+    this.#resetRefs();
+    await this.refreshInfo();
+    return `${this.title || '(untitled)'}\n${this.url}${done ? '' : '\n(page is still loading; use wait before reading it)'}`;
+  }
+  async refreshInfo() {
+    if (this.dialog) return;
+    const v = await this.evaluate('({u: location.href, t: document.title})').catch(() => null);
+    if (v) { this.url = v.u; this.title = v.t; }
+  }
+
+  // ---- reading ----------------------------------------------------------------------------------------------
+  async snapshot({ interactive = false, selectors = false, maxChars = 30000 } = {}) {
+    this.#noDialog();
+    const lines = [];
+    this.#refLines = selectors ? [] : null;
+    const { frameTree } = await this.#send('Page.getFrameTree');
+    const walkFrames = async (ft, depth) => {
+      let nodes;
+      try { ({ nodes } = await this.#send('Accessibility.getFullAXTree', { frameId: ft.frame.id })); }
+      catch { lines.push(`${'  '.repeat(depth)}- iframe ${ft.frame.url} (not readable from this tab)`); return; }
+      if (depth) lines.push(`${'  '.repeat(depth - 1)}- iframe ${ft.frame.url}:`);
+      this.#renderAx(nodes, depth, interactive, lines);
+      for (const child of ft.childFrames || []) await walkFrames(child, depth + 1);
+    };
+    await walkFrames(frameTree, 0);
+    // Verbose mode: a CSS selector for every interactive element, as a second way to address it.
+    await Promise.all((this.#refLines || []).slice(0, 400).map(async ({ index, backendNodeId }) => {
+      try {
+        const { object } = await this.#send('DOM.resolveNode', { backendNodeId });
+        lines[index] += ` sel=${JSON.stringify(await this.#inPage(object.objectId, 'return cssPath(this);'))}`;
+      } catch {}
+    }));
+    await this.refreshInfo();
+    let body = lines.join('\n');
+    if (body.length > maxChars) body = body.slice(0, maxChars) + `\n… truncated at ${maxChars} chars (use interactive:true or a larger maxChars)`;
+    return `${this.title}\n${this.url}\n${body || '(empty page)'}`;
+  }
+
+  #renderAx(nodes, baseDepth, interactiveOnly, out) {
+    const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+    const root = nodes.find((n) => !n.parentId) || nodes[0];
+    const prop = (n, name) => n.properties?.find((p) => p.name === name)?.value?.value;
+    const visit = (n, depth, parentName) => {
+      if (!n) return;
+      const role = n.role?.value || '';
+      let name = (n.name?.value || '').replace(/\s+/g, ' ').trim();
+      const kids = (n.childIds || []).map((id) => byId.get(id)).filter(Boolean);
+      // A nameless container holding only text is printed as one line instead of a parent plus text children.
+      const textOnly = !name && kids.length > 0 && kids.every((k) => k.role?.value === 'StaticText');
+      if (textOnly) name = kids.map((k) => k.name?.value || '').join(' ').replace(/\s+/g, ' ').trim();
+      let shown = !n.ignored && !SKIP.has(role);
+      if (shown && role === 'StaticText') shown = !!name && !parentName.includes(name);
+      const isInteractive = INTERACTIVE.has(role) || prop(n, 'focusable') === true && role !== 'StaticText' && !!name;
+      if (shown && interactiveOnly && !isInteractive) shown = false;
+      if (shown) {
+        let line = `${'  '.repeat(depth)}- ${role === 'StaticText' ? 'text' : role}`;
+        if (name) line += ` ${JSON.stringify(name.length > 200 ? name.slice(0, 200) + '…' : name)}`;
+        if (isInteractive && n.backendDOMNodeId) {
+          line += ` [ref=${this.#refFor(n.backendDOMNodeId)}]`;
+          this.#refLines?.push({ index: out.length, backendNodeId: n.backendDOMNodeId });
+        }
+        const value = n.value?.value;
+        if (value !== undefined && value !== '' && String(value) !== name) line += ` value=${JSON.stringify(String(value).slice(0, 100))}`;
+        for (const flag of ['checked', 'selected', 'expanded', 'disabled', 'required']) {
+          const v = prop(n, flag);
+          if (v === true || v === 'true' || v === 'mixed') line += ` [${flag}]`;
+        }
+        if (role === 'heading' && prop(n, 'level')) line += ` [level=${prop(n, 'level')}]`;
+        out.push(line);
+      }
+      const nextDepth = shown && !interactiveOnly ? depth + 1 : depth;
+      if (!textOnly) for (const k of kids) visit(k, nextDepth, shown ? name : parentName);
+    };
+    visit(root, baseDepth, '');
+  }
+
+  // Refs are never reused for a different element: a ref either still means the same node or fails as stale.
+  #refFor(backendNodeId) {
+    let ref = this.#refByNode.get(backendNodeId);
+    if (!ref) { ref = `e${++this.#nextRef}`; this.#refByNode.set(backendNodeId, ref); this.#refs.set(ref, backendNodeId); }
+    return ref;
+  }
+  #resetRefs() { this.#refs.clear(); this.#refByNode.clear(); }
+
+  async text(maxChars = 30000) {
+    const t = await this.evaluate('document.body ? document.body.innerText : ""');
+    return t.length > maxChars ? t.slice(0, maxChars) + `\n… truncated at ${maxChars} chars` : t;
+  }
+
+  async evaluate(expression) {
+    this.#noDialog();
+    const r = await this.#orDialog(this.#send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true }));
+    if (!r) throw new Err('dialog_open', `The script opened a ${this.dialog.type} dialog: ${JSON.stringify(this.dialog.message)}. Answer it with dialog; the script continues afterwards.`);
+    if (r.exceptionDetails) throw new Err('eval_error', r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result.value;
+  }
+
+  async screenshot({ fullPage = false } = {}) {
+    this.#noDialog();
+    // Page.captureScreenshot stalls on tabs that are not being painted, which is every background tab (measured:
+    // 15 s timeouts). A screencast makes Chrome produce frames for the tab regardless, in ~50 ms, even 8 at once.
+    let resized = false;
+    try {
+      if (fullPage) {
+        const { cssContentSize: s, cssLayoutViewport: v } = await this.#send('Page.getLayoutMetrics');
+        await this.#send('Emulation.setDeviceMetricsOverride', { width: Math.ceil(v.clientWidth), height: Math.min(Math.ceil(s.height), 8000), deviceScaleFactor: 0, mobile: false });
+        resized = true;
+        await sleep(150);
+      }
+      let latest = null, wake = () => {};
+      this.#onFrame = (f) => { latest = f; this.#send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {}); wake(); };
+      await this.#send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
+      const deadline = Date.now() + 10000;
+      while (!latest && Date.now() < deadline) await new Promise((r) => { wake = r; setTimeout(r, 200); });
+      if (!latest) throw new Err('screenshot_failed', 'Chrome produced no frame for this tab within 10s.');
+      // The first frame can be the last one painted before the tab went idle; give a fresher one a moment to arrive.
+      await sleep(200);
+      return latest.data;
+    } finally {
+      this.#onFrame = null;
+      await this.#send('Page.stopScreencast').catch(() => {});
+      if (resized) await this.#send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+    }
+  }
+
+  // ---- acting -----------------------------------------------------------------------------------------------
+  /** Resolve a snapshot ref (e12) or a CSS selector to a remote object. Never falls back to "something similar". */
+  async #resolve(target) {
+    this.#noDialog();
+    if (/^e\d+$/.test(target)) {
+      const backendNodeId = this.#refs.get(target);
+      if (!backendNodeId) throw new Err('stale_ref', `${target} is not a ref from this tab's current page. Take a new snapshot.`);
+      try { return (await this.#send('DOM.resolveNode', { backendNodeId })).object.objectId; }
+      catch { throw new Err('stale_ref', `${target} no longer exists on the page. Take a new snapshot.`); }
+    }
+    const r = await this.#send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(target)})` });
+    if (r.exceptionDetails) throw new Err('bad_selector', `Invalid CSS selector: ${target}`);
+    if (!r.result.objectId) throw new Err('not_found', `No element matches ${target}`);
+    return r.result.objectId;
+  }
+
+  #inPage(objectId, body, args = []) {
+    return this.#orDialog(this.#send('Runtime.callFunctionOn', {
+      objectId, returnByValue: true, userGesture: true, arguments: args.map((value) => ({ value })),
+      functionDeclaration: `function (...args) { ${IN_PAGE}\n${body} }`,
+    })).then((r) => r?.result?.value);
+  }
+
+  async #point(target, checkCovered) {
+    const objectId = await this.#resolve(target);
+    await this.#send('DOM.scrollIntoViewIfNeeded', { objectId }).catch(() => {});
+    const { quads } = await this.#send('DOM.getContentQuads', { objectId }).catch(() => ({ quads: [] }));
+    const q = quads.find((q) => Math.abs((q[2] - q[0]) * (q[5] - q[1])) > 1);
+    if (!q) throw new Err('not_visible', `${target} has no visible box. Use inspect to see why, or click with via:"js".`);
+    if (checkCovered) {
+      const cover = await this.#inPage(objectId, 'return coveredBy(this);');
+      // A real click would land on something else. Say so instead of clicking the wrong thing and reporting success.
+      if (cover) throw new Err('obscured', `${target} is covered by ${cover}, so a mouse click would not reach it. Dismiss what covers it, or use via:"js" / via:"keyboard" to activate it another way.`);
+    }
+    return { x: (q[0] + q[2] + q[4] + q[6]) / 4, y: (q[1] + q[3] + q[5] + q[7]) / 4 };
+  }
+
+  /** via: "mouse" (real pointer events, default), "js" (element.click()), "keyboard" (focus + Enter). Never falls back silently. */
+  async click(target, { double = false, via = 'mouse' } = {}) {
+    const load = this.#once('Page.frameStartedLoading', 250);
+    if (via === 'mouse') {
+      const { x, y } = await this.#point(target, true);
+      await this.#mouse('mouseMoved', x, y);
+      for (let n = 1; n <= (double ? 2 : 1); n++) {
+        await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: n });
+        await this.#orDialog(this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: n }));
+      }
+    } else if (via === 'js') {
+      await this.#inPage(await this.#resolve(target), 'this.click();');
+    } else if (via === 'keyboard') {
+      const focused = await this.#inPage(await this.#resolve(target), 'this.focus(); return document.activeElement === this;');
+      if (focused === false) throw new Err('not_focusable', `${target} cannot take keyboard focus, so it cannot be activated by keyboard. Try via:"js".`);
+      await this.#key('Enter');
+    } else throw new Err('bad_args', 'via must be "mouse", "js" or "keyboard".');
+    await this.#afterAction(load);
+    return this.#after(`clicked ${target}${via === 'mouse' ? '' : ` via ${via}`}`);
+  }
+  /** If the action started a page load, wait for it, so the next command does not read a half-loaded page.
+   *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too. */
+  async #afterAction(started) {
+    const loaded = this.#once('Page.loadEventFired', 8000);
+    let loading = await started;
+    if (!loading && !this.dialog) loading = await this.#send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, 2000).then((r) => r.result?.value !== 'complete', () => true);
+    if (loading) { this.#resetRefs(); await loaded; }
+  }
+  async hover(target) { const { x, y } = await this.#point(target); await this.#mouse('mouseMoved', x, y); return `hovering ${target}`; }
+
+  /** Everything known about one element: how to address it, what it responds to, and what could stop a click. */
+  async inspect(target) {
+    const objectId = await this.#resolve(target);
+    const d = await this.#inPage(objectId, `
+      const r = this.getBoundingClientRect(), cs = getComputedStyle(this);
+      const attrs = {}; for (const a of [...this.attributes].slice(0, 25)) attrs[a.name] = a.value.slice(0, 120);
+      return {
+        tag: this.localName, selector: cssPath(this), text: (this.innerText || this.value || '').trim().slice(0, 160), attrs,
+        box: [r.x, r.y, r.width, r.height].map(Math.round), inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth,
+        visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0,
+        disabled: !!this.disabled || this.getAttribute('aria-disabled') === 'true', pointerEvents: cs.pointerEvents, cursor: cs.cursor,
+        focusable: this.tabIndex >= 0, editable: this.isContentEditable || /^(input|textarea|select)$/.test(this.localName),
+        coveredBy: coveredBy(this), inFrame: window !== window.top, inShadowDom: this.getRootNode() !== document,
+        form: this.form ? cssPath(this.form) : undefined,
+      };`);
+    // Listeners on the element and on its ancestors (most frameworks delegate, so the handler is often higher up).
+    const listeners = async (id) => (await this.#send('DOMDebugger.getEventListeners', { objectId: id, depth: 0 }).catch(() => ({ listeners: [] }))).listeners;
+    const own = [...new Set((await listeners(objectId)).map((l) => l.type))];
+    const doc = (await this.#send('Runtime.evaluate', { expression: 'document' })).result.objectId;
+    const delegated = [...new Set((await listeners(doc)).map((l) => l.type))].filter((t) => /click|pointer|mouse|key|input|change|submit|touch/.test(t));
+    const ax = (await this.#send('Accessibility.getPartialAXTree', { objectId, fetchRelatives: false }).catch(() => ({ nodes: [] }))).nodes[0];
+    const problems = [];
+    if (!d.visible) problems.push('not visible');
+    if (d.disabled) problems.push('disabled');
+    if (d.pointerEvents === 'none') problems.push('pointer-events: none');
+    if (d.coveredBy) problems.push(`covered by ${d.coveredBy}`);
+    if (!d.inViewport) problems.push('outside the viewport (it is scrolled into view before a click)');
+    const ways = ['click (mouse)', 'click via:"js"'];
+    if (d.focusable) ways.push('click via:"keyboard"', 'press Enter / Space after focusing');
+    if (d.attrs.href) ways.push(`navigate ${d.attrs.href}`);
+    if (d.form) ways.push(`submit its form: eval document.querySelector(${JSON.stringify(d.form)}).requestSubmit()`);
+    return [
+      `<${d.tag}> ${JSON.stringify(d.text)}`,
+      `selector: ${d.selector}`,
+      `role: ${ax?.role?.value || '(none)'}   accessible name: ${JSON.stringify(ax?.name?.value || '')}`,
+      `box: x=${d.box[0]} y=${d.box[1]} w=${d.box[2]} h=${d.box[3]}   visible: ${d.visible}   in viewport: ${d.inViewport}   focusable: ${d.focusable}   editable: ${d.editable}`,
+      `cursor: ${d.cursor}   pointer-events: ${d.pointerEvents}   disabled: ${d.disabled}${d.inFrame ? '   (inside an iframe)' : ''}${d.inShadowDom ? '   (inside shadow DOM)' : ''}`,
+      `listeners on element: ${own.join(', ') || 'none'}`,
+      `listeners delegated at document: ${delegated.join(', ') || 'none'}`,
+      `attributes: ${Object.entries(d.attrs).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ') || 'none'}`,
+      `click blockers: ${problems.join('; ') || 'none found'}`,
+      `ways to activate: ${ways.join(' | ')}`,
+    ].join('\n');
+  }
+
+  /** Quick structural accessibility checks. Not a WCAG certification: no colour-contrast or screen-reader testing. */
+  async audit() {
+    const found = await this.evaluate(`(() => { ${IN_PAGE}
+      const out = {}; const add = (rule, el) => (out[rule] ||= []).push(el ? cssPath(el) : '');
+      const name = (el) => (el.getAttribute('aria-label') || (el.getAttribute('aria-labelledby') || '').split(' ').map((i) => document.getElementById(i)?.textContent || '').join(' ')
+        || (el.labels && [...el.labels].map((l) => l.textContent).join(' ')) || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || el.value && el.type === 'submit' && el.value
+        || el.textContent || [...el.querySelectorAll('img[alt]')].map((i) => i.alt).join(' ') || '').trim();
+      if (!document.documentElement.lang) add('page has no lang attribute');
+      if (!document.title.trim()) add('page has no title');
+      if (!document.querySelector('h1')) add('page has no h1');
+      for (const el of document.querySelectorAll('img:not([alt]):not([role=presentation])')) add('image without alt text', el);
+      for (const el of document.querySelectorAll('a[href], button, [role=button], [role=link], input:not([type=hidden]), select, textarea')) if (!name(el)) add('control without an accessible name', el);
+      for (const el of document.querySelectorAll('[onclick], [tabindex]')) if (el.tabIndex > 0) add('positive tabindex (breaks tab order)', el);
+      for (const el of document.querySelectorAll('div, span, li, td, img, p')) {
+        if (el.closest('a[href], button, [role], label, input, select, textarea')) continue;
+        if ((el.hasAttribute('onclick') || getComputedStyle(el).cursor === 'pointer' && !(el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer')) && el.tabIndex < 0) add('clickable but not keyboard reachable (no role/tabindex)', el);
+      }
+      const ids = {}; for (const el of document.querySelectorAll('[id]')) (ids[el.id] ||= []).push(el);
+      for (const list of Object.values(ids)) if (list.length > 1) add('duplicate id', list[1]);
+      let last = 0; for (const h of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) { const l = Number(h.localName[1]); if (last && l > last + 1) add('heading level skipped', h); last = l; }
+      for (const el of document.querySelectorAll('a[href="#"], a[href^="javascript:"]')) add('link that is really a button', el);
+      return out; })()`);
+    const rules = Object.entries(found);
+    if (!rules.length) return 'No structural accessibility problems found (checks: names, alt text, headings, ids, keyboard reachability, lang/title). Colour contrast is not checked.';
+    return rules.map(([rule, sels]) => `${rule} (${sels.length})${sels[0] ? ':\n' + sels.slice(0, 8).map((s) => `  ${s}`).join('\n') + (sels.length > 8 ? `\n  … ${sels.length - 8} more` : '') : ''}`).join('\n')
+      + '\nColour contrast is not checked.';
+  }
+
+  async fill(target, value) {
+    const objectId = await this.#resolve(target);
+    const kind = (await this.#send('Runtime.callFunctionOn', {
+      objectId, returnByValue: true, arguments: [{ value }],
+      functionDeclaration: `function (v) {
+        this.scrollIntoView({ block: 'center' });
+        if (this.tagName === 'SELECT') {
+          const o = [...this.options].find((o) => o.value === v || o.label === v || o.text.trim() === v);
+          if (!o) return 'no_option';
+          this.value = o.value;
+          this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'select';
+        }
+        this.focus();
+        if (this.type === 'password') return (typeof this.select === 'function' && this.select(), 'secret');
+        if (typeof this.select === 'function') this.select();
+        else if (this.isContentEditable) document.getSelection().selectAllChildren(this);
+        else return 'not_editable';
+        return 'text';
+      }`,
+    })).result.value;
+    if (kind === 'no_option') throw new Err('not_found', `No option "${value}" in ${target}`);
+    if (kind === 'not_editable') throw new Err('not_editable', `${target} is not a text field, select, or editable element.`);
+    if (kind === 'secret') this.secretInput = true;
+    if (kind === 'text' || kind === 'secret') {
+      if (value === '') await this.#key('Delete'); else await this.#send('Input.insertText', { text: value });
+    }
+    return `filled ${target}`;
+  }
+
+  async type(text) {
+    this.secretInput = await this.evaluate('document.activeElement?.type === "password"').catch(() => false);
+    await this.#send('Input.insertText', { text });
+    return `typed ${text.length} chars`;
+  }
+
+  async press(combo) {
+    this.#noDialog();
+    const parts = combo.split('+').map((s) => s.trim()).filter(Boolean);
+    const key = parts.pop();
+    let modifiers = 0;
+    for (const m of parts) { if (!MODS[m]) throw new Err('bad_key', `Unknown modifier ${m}`); modifiers |= MODS[m]; }
+    const load = this.#once('Page.frameStartedLoading', 250);
+    await this.#key(key, modifiers);
+    await this.#afterAction(load);
+    return this.#after(`pressed ${combo}`);
+  }
+
+  async #key(key, modifiers = 0) {
+    let vk, code, text;
+    if (KEYS[key]) [vk, code, text] = KEYS[key];
+    else if (key.length === 1) { vk = key.toUpperCase().charCodeAt(0); code = /[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : ''; text = key; }
+    else throw new Err('bad_key', `Unknown key ${key}. Use a single character or one of: ${Object.keys(KEYS).join(', ')}`);
+    const name = key === 'Space' ? ' ' : key;
+    const base = { key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers };
+    const printable = text && !(modifiers & ~MODS.Shift);
+    await this.#orDialog(this.#send('Input.dispatchKeyEvent', { ...base, type: printable ? 'keyDown' : 'rawKeyDown', ...(printable ? { text } : {}) }));
+    await this.#orDialog(this.#send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' }));
+  }
+
+  async scroll({ target, dx = 0, dy = 0 } = {}) {
+    if (target) { const objectId = await this.#resolve(target); await this.#send('DOM.scrollIntoViewIfNeeded', { objectId }); return `scrolled ${target} into view`; }
+    await this.evaluate(`window.scrollBy(${Number(dx) || 0}, ${Number(dy) || 0})`);
+    return `scrolled by ${dx},${dy}`;
+  }
+
+  async upload(target, files) {
+    const objectId = await this.#resolve(target);
+    await this.#send('DOM.setFileInputFiles', { objectId, files });
+    return `attached ${files.length} file(s) to ${target}`;
+  }
+
+  async wait({ ms, text, selector, gone, timeoutMs = 15000 } = {}) {
+    if (ms !== undefined) { await sleep(Math.min(Number(ms) || 0, 60000)); return `waited ${ms}ms`; }
+    const cond = selector ? `!!document.querySelector(${JSON.stringify(selector)})`
+      : text ? `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})` : null;
+    if (!cond) throw new Err('bad_args', 'wait needs one of: ms, text, selector');
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      this.#alive();
+      const ok = await this.evaluate(cond).catch((e) => { if (e.code === 'dialog_open' || e.code === 'tab_gone') throw e; return false; });
+      if (ok === !gone) return `${selector ? 'selector ' + selector : 'text ' + JSON.stringify(text)} ${gone ? 'is gone' : 'is present'}`;
+      if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms; condition not met.`);
+      await sleep(150);
+    }
+  }
+
+  async answerDialog(accept, promptText) {
+    if (!this.dialog) throw new Err('no_dialog', 'There is no dialog open on this tab.');
+    await this.#send('Page.handleJavaScriptDialog', { accept, promptText });
+    this.dialog = null;
+    return accept ? 'dialog accepted' : 'dialog dismissed';
+  }
+
+  // ---- internals --------------------------------------------------------------------------------------------
+  #onDialog(p) {
+    // alert and beforeunload carry no decision, so they never block a task; confirm/prompt wait for the agent.
+    if (p.type === 'alert' || p.type === 'beforeunload') {
+      this.lastAlert = p.message;
+      this.#send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    } else {
+      this.dialog = { type: p.type, message: p.message, defaultPrompt: p.defaultPrompt };
+      for (const wake of this.#dialogWaiters) wake();
+    }
+  }
+  /** Chrome holds back the reply to whatever opened a confirm/prompt until it is answered. Stop waiting when that
+   *  happens (resolving undefined) so the agent is told about the dialog instead of timing out. */
+  #orDialog(p) {
+    return new Promise((resolve, reject) => {
+      const wake = () => resolve(undefined);
+      this.#dialogWaiters.add(wake);
+      p.then(resolve, reject).finally(() => this.#dialogWaiters.delete(wake));
+    });
+  }
+  async #after(msg) {
+    await sleep(60);
+    if (this.dialog) return `${msg}\nA ${this.dialog.type} dialog opened: ${JSON.stringify(this.dialog.message)}. Answer it with dialog.`;
+    if (this.lastAlert !== undefined) { msg += `\n(page showed an alert: ${JSON.stringify(this.lastAlert)}; it was accepted)`; this.lastAlert = undefined; }
+    return msg;
+  }
+  #noDialog() {
+    this.#alive();
+    if (this.dialog) throw new Err('dialog_open', `A ${this.dialog.type} dialog is open: ${JSON.stringify(this.dialog.message)}. Answer it with dialog first.`);
+  }
+  #alive() { if (this.gone) throw new Err('tab_gone', `This tab is gone (${this.gone}). Open a new tab; nothing else was touched.`); }
+  #send(method, params, timeoutMs) { this.#alive(); return this.#cdp.send(method, params, this.sessionId, timeoutMs); }
+  #mouse(type, x, y, extra = {}) { return this.#send('Input.dispatchMouseEvent', { type, x, y, ...extra }); }
+  #on(event, fn) {
+    const wrapped = (params, sessionId) => { if (sessionId === this.sessionId) fn(params); };
+    this.#cdp.on(event, wrapped); this.#listeners.push([event, wrapped]);
+  }
+  /** Resolves true when the event fires on this tab, false on timeout. Never rejects. */
+  #once(event, timeoutMs) {
+    return new Promise((resolve) => {
+      const fn = (params, sessionId) => { if (sessionId === this.sessionId && !(params?.frame?.parentId)) done(true); };
+      const done = (v) => { clearTimeout(timer); this.#cdp.off(event, fn); resolve(v); };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      this.#cdp.on(event, fn);
+    });
+  }
+}

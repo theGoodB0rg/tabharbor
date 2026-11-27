@@ -1,0 +1,102 @@
+// Process-level tests: real daemon, real CLI and MCP client processes, real crashes.
+import { CHROME_ARGS, cleanupTmp, outsider, profileDir, sleep, startSite, until } from './helpers.js';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'tabharbor.js');
+const HOME = process.env.TABHARBOR_HOME;
+fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ defaultBrowser: 'd', browsers: { d: { userDataDir: profileDir('d'), args: CHROME_ARGS } } }));
+
+const cli = (...args) => new Promise((resolve) => execFile(process.execPath, [BIN, ...args], (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout.trim(), err: stderr.trim() })));
+const ok = async (...args) => { const r = await cli(...args); assert.equal(r.code, 0, `tabharbor ${args.join(' ')} failed: ${r.err}`); return r.out; };
+const status = async () => JSON.parse(await ok('status', '--json'));
+const wsOf = () => { const [port, p] = fs.readFileSync(path.join(profileDir('d'), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
+const taskPages = async (o) => (await o.pages()).filter((p) => p.url.includes('/page?id='));
+
+/** Minimal MCP client over stdio. */
+function mcpClient() {
+  const proc = spawn(process.execPath, [BIN, 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = '', id = 0; const pending = new Map();
+  proc.stdout.on('data', (d) => { buf += d; for (let i; (i = buf.indexOf('\n')) >= 0;) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); pending.get(m.id)?.(m); pending.delete(m.id); } });
+  const request = (method, params) => new Promise((resolve) => { pending.set(++id, resolve); proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  const tool = async (name, args = {}) => { const r = (await request('tools/call', { name, arguments: args })).result; return { text: r.content[0].text, title: r.content[0].text.split('\n')[0], isError: !!r.isError }; };
+  return { proc, request, tool };
+}
+
+let site, o;
+before(async () => { site = await startSite(); });
+after(async () => {
+  await cli('stop', '--force');
+  try { o ||= await outsider(wsOf()); o.send('Browser.close').catch(() => {}); await sleep(500); o.close(); } catch {}
+  site.close(); await sleep(500); cleanupTmp();
+});
+
+test('six agents cold-starting at once get one daemon, one browser, six separate leases', async () => {
+  const leases = await Promise.all(Array.from({ length: 6 }, (_, i) => ok('acquire', `cold-${i}`, '-q')));
+  assert.equal(new Set(leases).size, 6);
+  const log = fs.readFileSync(path.join(HOME, 'daemon.log'), 'utf8');
+  assert.equal(log.match(/listening on/g).length, 1, 'exactly one daemon won the pipe');
+  const s = await status();
+  assert.equal(s.leases.length, 6);
+  o = await outsider(wsOf());
+  await Promise.all(leases.map((l, i) => ok('tab_open', `${site.url}/page?id=${i}`, '--lease', l)));
+  assert.equal((await taskPages(o)).length, 6);
+  assert.equal(await ok('eval', 'document.title', '--lease', leases[3]), 'page 3');
+  const bad = await cli('eval', 'document.title', '--lease', 'not-a-lease');
+  assert.notEqual(bad.code, 0); assert.match(bad.err, /^no_lease/);
+  const refused = await cli('stop');
+  assert.match(refused.out + refused.err, /busy/, 'stop must not interrupt active tasks');
+  assert.equal((await status()).leases.length, 6);
+  await Promise.all(leases.map((l) => ok('release', '--lease', l)));
+  await until(async () => (await taskPages(o)).length === 0, 5000, 'tabs closed on release');
+});
+
+test('MCP: tools work, and killing the agent process reclaims its lease and closes its tabs', async (t) => {
+  const a = mcpClient(), b = mcpClient();
+  t.after(() => { a.proc.kill(); b.proc.kill(); });
+  const init = await a.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+  assert.equal(init.result.serverInfo.name, 'tabharbor');
+  const names = (await a.request('tools/list')).result.tools.map((t) => t.name);
+  for (const n of ['acquire', 'release', 'tab_open', 'snapshot', 'click', 'inspect', 'audit']) assert.ok(names.includes(n), `missing tool ${n}`);
+  await a.tool('acquire', { task: 'mcp-a' }); await b.tool('acquire', { task: 'mcp-b' });
+  // Neither client passes a lease id: each is implicitly confined to its own.
+  await a.tool('tab_open', { url: `${site.url}/page?id=mcpA` }); await b.tool('tab_open', { url: `${site.url}/page?id=mcpB` });
+  assert.equal((await a.tool('eval', { js: 'document.title' })).title, 'page mcpA');
+  assert.equal((await b.tool('eval', { js: 'document.title' })).title, 'page mcpB');
+  assert.doesNotMatch((await a.tool('tab_list')).text, /mcpB/);
+  const err = await a.tool('click', { target: '#missing' });
+  assert.ok(err.isError); assert.match(err.text, /^not_found/);
+  assert.equal((await taskPages(o)).length, 2);
+  a.proc.kill();                                    // the agent crashes
+  await until(async () => (await status()).leases.length === 1, 8000, 'crashed client lease reclaimed');
+  await until(async () => (await taskPages(o)).length === 1, 5000, 'crashed client tab closed');
+  assert.equal((await b.tool('eval', { js: 'document.title' })).title, 'page mcpB', 'the surviving agent is unaffected');
+  b.proc.stdin.end();                               // the agent exits normally without releasing
+  await until(async () => (await status()).leases.length === 0, 8000, 'exited client lease reclaimed');
+  await until(async () => (await taskPages(o)).length === 0, 5000, 'exited client tab closed');
+});
+
+test('a daemon crash leaves no orphan tabs: the next daemon closes them', async () => {
+  const lease = await ok('acquire', 'doomed', '-q');
+  await ok('tab_open', `${site.url}/page?id=orphan`, '--lease', lease);
+  const { pid } = await status();
+  process.kill(pid, 'SIGKILL');
+  await until(async () => (await cli('status')).out.includes('not running'), 5000, 'daemon dead');
+  assert.equal((await taskPages(o)).length, 1, 'the tab outlives the crashed daemon');
+  const fresh = await ok('acquire', 'after-crash', '-q');   // starts a new daemon, which reads the journal
+  assert.notEqual((await status()).pid, pid);
+  await until(async () => (await taskPages(o)).length === 0, 5000, 'orphan tab swept');
+  const stale = await cli('tab_list', '--lease', lease);
+  assert.match(stale.err, /^no_lease/, 'the old lease is dead, explicitly');
+  await ok('release', '--lease', fresh);
+});
+
+test('stopping the daemon leaves the shared browser running', async () => {
+  await ok('stop');
+  await until(async () => (await cli('status')).out.includes('not running'), 5000, 'daemon stopped');
+  assert.ok((await o.pages()).length >= 1, 'the browser is still up and still answers');
+});

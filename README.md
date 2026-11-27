@@ -1,0 +1,218 @@
+# Tabharbor
+
+One logged-in Chrome, many AI agents, no collisions.
+
+Tabharbor lets any number of coding agents (Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, anything that speaks MCP or can run a CLI) use **your real, already-signed-in browser at the same time**. Each task gets a temporary *lease* that owns its own tabs. By default a task controls only the tabs it opened, and everything it opened is closed when it finishes, crashes, or goes quiet. Isolation is there to prevent collisions, not to forbid cooperation: a task can deliberately take over a tab you already have open, and every task can see what the others are doing.
+
+- **Shared mode (default):** your existing Chrome, cookies and logins. No per-agent profiles.
+- **Isolated mode:** a clean, logged-out throwaway browser session for anonymous or test work.
+- **Zero dependencies.** Plain Node 22+, no build step, no extension, no account, no cloud.
+
+> "Tabharbor" is a working name. It appears in `package.json`, `src/config.js` (`NAME`) and the `bin/` file name.
+
+## Install
+
+```
+npm install -g .          # from this folder; or `npm link` while developing
+tabharbor doctor
+```
+
+### Connect your agents (once)
+
+Every agent gets the same stdio MCP server: command `tabharbor`, argument `mcp`.
+
+| Agent | Setup |
+|---|---|
+| Claude Code | `claude mcp add --scope user tabharbor -- tabharbor mcp` |
+| Codex CLI | `codex mcp add tabharbor -- tabharbor mcp` |
+| Gemini CLI | `gemini mcp add --scope user tabharbor tabharbor mcp` |
+| OpenCode / Antigravity / others | add an MCP server with command `tabharbor` and args `["mcp"]` |
+
+Agents without MCP can use the CLI, which exposes the identical tools.
+
+### Make your Chrome reachable
+
+Chrome (136+) refuses a debugging port on its default profile, so for your main profile you switch it on inside Chrome:
+open `chrome://inspect/#remote-debugging` and enable **Allow remote debugging for this browser instance**. Chrome asks you to click **Allow** the first time Tabharbor connects. Because Tabharbor holds a single connection for all agents, that is once per Chrome run, not once per agent.
+
+Any other profile directory is started for you, with debugging on, the first time a task asks for it.
+
+## How an agent uses it
+
+```
+acquire  { task: "check-invoices" }            → lease
+tab_open { url: "https://…" }                  → t1 (opened in the background, no focus stealing)
+snapshot / click / fill / press / wait / eval / screenshot …
+release                                        → all of the lease's tabs close
+```
+
+CLI equivalent:
+
+```
+$env:TABHARBOR_LEASE = tabharbor acquire check-invoices -q
+tabharbor tab_open https://example.com
+tabharbor snapshot --interactive
+tabharbor click e3
+tabharbor release
+```
+
+`tabharbor acquire <task> --browser isolated` gives a clean session instead, and `--profile <name>` picks a Chrome profile. `tabharbor help` lists every tool.
+
+### Several Chrome profiles at once
+
+If you have more than one Chrome profile open (say a personal one and a work one), they all live in the same Chrome and one connection reaches all of them, so there is still one Allow prompt. A task says which profile it wants by the name Chrome shows for it:
+
+```
+tabharbor acquire review-invoices --profile Vera
+```
+
+Each lease is pinned to one profile for its whole life. Without `--profile` it uses the browser's configured `profileDirectory`, or the main `Default` profile. `tabs_all` shows which profile every tab is in, and `status` / `activity` show which profile each task is working in.
+
+How it works, because Chrome does not make this easy: a tab opened through the debugging protocol lands in whichever profile you used last, and only that one can be targeted directly. So Tabharbor opens a background tab, checks which profile it actually landed in, and keeps it only if that is the right one. Otherwise it asks Chrome's own launcher to open a uniquely marked page in the wanted profile and claims exactly that tab. The second path opens the tab in the foreground of that profile's window; the first does not.
+### Tools
+
+| Group | Tools |
+|---|---|
+| Lease | `acquire`, `release` |
+| Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
+| Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
+| Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
+| Navigate | `navigate`, `back`, `forward`, `reload`, `wait` |
+| Read | `snapshot` (accessibility tree with element refs; `selectors: true` adds CSS selectors), `text`, `screenshot`, `eval` |
+| Act | `click` (`via: mouse \| js \| keyboard`), `fill`, `type`, `press`, `hover`, `scroll`, `upload`, `dialog` |
+| DevTools | `console` (log, errors, exceptions), `network` (request list; with an id: headers, sent body, response body), `inject` (script that runs now and on every later page load) |
+| Feedback | `report_problem` (an agent records that the tool itself misbehaved, with its last audited actions attached, in `~/.tabharbor/problems.md`) |
+| Diagnose | `inspect` (selector, role, attributes, event listeners, what covers the element, every way to activate it), `audit` (structural accessibility check) |
+
+When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
+
+### Human commands
+
+```
+tabharbor status                 who holds what
+tabharbor log [-n 50] [--task x] audit log: every action, by every agent, with its outcome
+tabharbor evict <id-prefix|task> reclaim a lease by hand
+tabharbor stop [--force]         stop the daemon (refused while tasks are active unless forced)
+tabharbor problems               problems agents reported about the tool itself (`report_problem`)
+tabharbor doctor                 check Chrome, configured browsers, daemon
+```
+
+## Configuration (optional)
+
+`~/.tabharbor/config.json`. With no file, the default browser is your main Chrome profile.
+
+```json
+{
+  "defaultBrowser": "daily",
+  "browsers": {
+    "daily": { "userDataDir": "C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\User Data" },
+    "work":  { "userDataDir": "D:\\chrome-profiles\\work", "port": 9223 },
+    "other": { "port": 9224 }
+  },
+  "leaseTtlMinutes": 15,
+  "maxTabsPerLease": 10,
+  "isolated": { "headless": true },
+  "blockedSites": ["mybank.com"],
+  "allowTakeover": true,
+  "allowFileUrls": true,
+  "allowBrowserPages": false,
+  "showSecretHeaders": false
+}
+```
+
+A browser entry is one of: `userDataDir` (found through Chrome's `DevToolsActivePort` file, launched if not running), `port` (attach only), or `endpoint` (a full `ws://` URL). Optional: `profileDirectory`, `args`, `launch: false`. Two entries may not share a `userDataDir`: one Chrome process serves a whole user data directory.
+
+## Guarantees, and how each is enforced
+
+| Guarantee | Mechanism |
+|---|---|
+| A task cannot touch another task's tabs or yours by accident | Tabs are addressed by a name (`t1`) that only resolves inside the caller's lease, and the daemon attaches only to tabs a lease created or explicitly took. The single way across is `tab_take`: it must name the tab, refuses one another task holds unless `steal: true`, tells the task that lost it, and never closes a tab it did not create. |
+| No silent switch to another tab | A closed or crashed tab makes commands fail with `tab_gone`. The lease's "current tab" is cleared, never re-pointed. |
+| No stale element mix-ups | Element refs are never reused; after navigation they fail with `stale_ref`. |
+| No wrong-element clicks | A click whose target is covered fails with `obscured` instead of landing on the overlay. |
+| No double launch on one profile | One daemon is the only launcher; concurrent requests share one attempt. A profile already open without debugging is refused (`profile_in_use`), never launched again. |
+| No global lock | Commands are serialised per tab only. Different tabs and leases run fully in parallel. |
+| No orphans when an agent crashes | MCP: the agent's exit closes the pipe and the daemon reclaims its leases at once. CLI: `--owner-pid`, plus an idle timeout on every lease. |
+| No orphans when the daemon crashes | Owned tab ids are journaled; the next daemon closes leftovers when it connects. Leftover isolated browsers are shut down and their temp profiles deleted. |
+| No stale locks | The daemon is a singleton by owning a named pipe (unix socket elsewhere). There are no lock or pid files. |
+| Shutdown never interrupts a task | `stop` is refused while leases exist unless `--force`. Stopping never closes the shared browser. |
+| Browser restarts are survived | When Chrome goes away, leases stay, their tabs are reported gone, and the next `tab_open` reconnects (or relaunches). |
+| Popups do not leak | A tab opened by a page joins the lease of the page that opened it and is closed with it. |
+
+`npm test` proves these against a real Chrome: 8 concurrent tasks with interleaved input, tabs closed from outside, agent processes killed, the daemon killed, six agents cold-starting at once, browser restarts. `TH_HEADED=1 npm test` runs the same suite with visible windows.
+
+## Security
+
+Tabharbor drives a browser that is signed in to your accounts. The approach is to leave agents capable and make them accountable: nearly everything is allowed by default, every action is written to an audit log, and the limits you do choose are settings enforced in the daemon, where no agent or web page can argue with them.
+
+### Audit log
+
+`~/.tabharbor/audit.log` gets one JSON line for every tool call by every agent, ordinary work included: time, task, tool, arguments, tab and URL, outcome (or error code), and duration. Lease start and end are recorded with the reason (released, expired, client disconnected, evicted). Refused calls are recorded too. Text typed into password fields is stored as a length only, and lease ids are never written. View it with `tabharbor log`, `tabharbor log -n 200` or `tabharbor log --task <name>`. The file rotates at 20 MB.
+
+### Controls
+
+| Risk | What is done |
+|---|---|
+| A web page reaching the control channel | There is no HTTP port. Agents connect over a named pipe (Windows) or a `0600` unix socket in a `0700` directory, which web content cannot open. |
+| Agents on sites they should never touch | `blockedSites` in the config. Listed hosts (and subdomains) cannot be opened, taken over, read or acted on. A tab that lands on one through a redirect can only be navigated away. |
+| Browser-internal pages | `chrome://` and extension pages are off until `allowBrowserPages: true`. `file:` is on and can be turned off with `allowFileUrls: false`. `javascript:` URLs are refused; script goes through `eval` / `inject`, which are audited. |
+| Credentials leaking through the network view | `Cookie`, `Set-Cookie`, `Authorization` and API-key style headers are shown as "hidden, N chars" unless `showSecretHeaders` is set. |
+| Secrets in logs | The activity view other agents see never contains typed text. The audit log keeps typed text except for password fields. |
+| Prompt injection from page content | Agents are told in the server instructions that page content is data, not instructions. This reduces the risk; it cannot remove it, which is why the blocklist exists. |
+| Taking over your open tabs | Explicit (`tab_take`), refused for blocked sites, and can be turned off entirely with `allowTakeover: false`. |
+| Malformed or oversized tool input | Every call is checked against the tool's schema: unknown parameters, wrong types and invalid choices are rejected. |
+
+What it does not defend against: other software running as your own user. Anything on your account can already attach to Chrome's debugging port directly, so lease ids are collision guards between cooperating agents, not secrets from hostile local programs. JavaScript run with `eval` or `inject` has the page's own powers on that site (it can read non-HttpOnly cookies there), which is the point of those tools; block the sites where that is unacceptable.
+## Design decisions
+
+Research covered Vercel's agent-browser (source at v0.38.1 and main, issue tracker, and a local reproduction), Playwright MCP, Chrome DevTools MCP, Browser MCP, Claude in Chrome and several smaller projects.
+
+1. **Not a wrapper around agent-browser.** Reproduced locally on 0.38.1: two unpinned sessions drove the same tab; with `--pin-tab` a session could still switch to, navigate and close another session's pinned tab. In source, every session daemon attaches to every tab in the browser, tabs open in the foreground, tabs are never cleaned up, and a session whose daemon died relaunches as an isolated browser when `--cdp` is omitted. Later versions add an advisory lock for pinned tabs only. These are structural, so ownership had to live in a layer that agents cannot bypass.
+2. **One daemon, one connection per browser.** Chrome's opt-in debugging mode prompts for consent on every new connection. A single shared connection means one prompt per Chrome run, and gives one place that knows who owns what.
+3. **Raw CDP instead of Playwright or Puppeteer.** Playwright's `connectOverCDP` attaches to every tab, including the user's. Speaking CDP directly lets the daemon attach only to tabs it created. It also removes every dependency.
+4. **No browser extension.** Playwright MCP's extension mode and Browser MCP get per-client tabs through an extension. Tabharbor needs nothing installed in the browser, and adds leases, timeouts and crash cleanup, which those do not have. The cost: no visible tab-group colouring (that API is extension-only).
+5. **Background tabs with focus emulation.** Measured on Chrome 158: a plain background tab ignores clicks and cannot be captured; with `Emulation.setFocusEmulationEnabled` clicks, typing and screenshots work without bringing the tab or window forward.
+6. **Isolated mode reuses the same engine.** It launches a throwaway Chrome with an empty temp profile and gives each lease its own incognito-style context, which is the same isolation model Playwright uses, without a second automation stack or a browser download. The page driver sits behind one class (`src/tab.js`), so a Playwright backend could be added later if needed.
+7. **MCP over stdio as the universal interface.** Every agent supports it, and the process lifetime of the stdio server doubles as the crash signal.
+
+## Limits to know about
+
+- Cross-origin iframes are listed in snapshots but not readable or clickable yet.
+- Downloads, request blocking or mocking, cookie editing, PDF export and device emulation are not implemented. Network and console are read-only views.
+- `audit` is a structural check, not a WCAG certification (no colour contrast).
+- A tab for a profile you did not use most recently opens in the foreground of that profile's window (a Chrome limitation without an extension).
+- Developed and tested on Windows 10 with Chrome 158. macOS and Linux paths are written but untested.
+
+## Roadmap
+
+1. Cross-origin iframe support (attach child targets under the owning tab).
+2. Downloads into a per-lease folder.
+3. Request blocking/mocking and cookie read/write, completing the DevTools set.
+4. Optional per-lease site allowlist and confirmation for sensitive actions.
+5. Optional own-window mode per lease as a visible ownership marker.
+6. Streamable HTTP MCP endpoint alongside stdio.
+7. macOS and Linux test runs; publish to npm.
+
+## Layout
+
+```
+bin/tabharbor.js   CLI entry
+src/cdp.js         browser websocket + sessions (the only wire-protocol code)
+src/browser.js     find / launch / connect a Chrome; isolated browser
+src/tab.js         drive one tab (the automation backend)
+src/devtools.js    console, network log and script injection for a tab
+src/broker.js      leases, ownership, take-over, activity log, reaping, crash journal
+src/policy.js      the configurable limits: blocked sites, URL schemes, hidden headers, argument checks
+src/audit.js       append-only audit log of every call
+src/tools.js       the tool table shared by MCP and CLI
+src/daemon.js      singleton process and pipe server
+src/client.js      daemon connection with auto-start
+src/mcp.js         stdio MCP server
+test/              ownership, concurrency, crash and lifecycle tests
+```
+
+## Third-party code and licensing
+
+Tabharbor contains no third-party code and has no runtime or development dependencies. It talks to Chrome through the public Chrome DevTools Protocol and to agents through the public Model Context Protocol. agent-browser (Apache-2.0), Playwright MCP (Apache-2.0) and Browser MCP (Apache-2.0) were studied for behaviour and design; no code was copied from them.
+
+The project is currently unlicensed (all rights reserved) so that the choice of licence stays open.

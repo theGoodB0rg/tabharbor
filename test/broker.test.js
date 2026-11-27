@@ -1,0 +1,403 @@
+// In-process tests of ownership, concurrency and cleanup against a real Chrome.
+import { CHROME_ARGS, TMP, cleanupTmp, outsider, profileDir, sleep, startSite, until } from './helpers.js';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { after, afterEach, before, test } from 'node:test';
+import { Broker } from '../src/broker.js';
+import { dispatch } from '../src/tools.js';
+import { findChrome } from '../src/config.js';
+
+const cfg = (extra = {}) => ({
+  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED },
+  browsers: { main: { userDataDir: profileDir('main'), args: CHROME_ARGS }, second: { userDataDir: profileDir('second'), args: CHROME_ARGS } }, ...extra,
+});
+const wsOf = (name) => { const [port, p] = fs.readFileSync(path.join(profileDir(name), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
+const rejectsWith = (code) => (e) => { assert.equal(e.code, code, `expected ${code}, got ${e.code}: ${e.message}`); return true; };
+
+let site, broker, human, humanTab;
+const call = (conn, name, params) => dispatch(broker, conn, name, params).then((r) => r.text);
+const acquire = async (conn, task, extra) => (await dispatch(broker, conn, 'acquire', { task, ...extra })).lease;
+
+before(async () => {
+  site = await startSite();
+  broker = new Broker(cfg());
+  const l = await acquire(1, 'warmup');            // launches Chrome
+  await call(1, 'release', { lease: l });
+  human = await outsider(wsOf('main'));
+  humanTab = await human.open(`${site.url}/page?id=human`);   // stands in for the user's own tab
+});
+after(async () => {
+  human?.close();
+  const ws = wsOf('main');
+  await broker.shutdown();
+  for (const w of [ws, ...['second'].filter((n) => fs.existsSync(path.join(profileDir(n), 'DevToolsActivePort'))).map(wsOf)]) {
+    try { const o = await outsider(w); o.send('Browser.close').catch(() => {}); await sleep(300); o.close(); } catch {}
+  }
+  site.close();
+  await sleep(500); cleanupTmp();
+});
+
+// A failing test must not leave leases behind for the next one.
+afterEach(async () => {
+  for (const id of [...broker.leases.keys()]) await broker.release(id, 'test cleanup');
+  await until(async () => (await ours()) === 0, 8000, 'all task tabs closed');
+});
+// Tabs on the fixture site other than the human's: everything tasks have open in the shared browser.
+const ours = async () => (await human.pages()).filter((p) => p.url.startsWith(site.url) && p.targetId !== humanTab).length;
+
+test('a lease sees and controls only its own tabs', async () => {
+  const a = await acquire(1, 'a'), b = await acquire(2, 'b');
+  await call(1, 'tab_open', { lease: a, url: `${site.url}/page?id=A` });
+  await call(2, 'tab_open', { lease: b, url: `${site.url}/page?id=B` });
+  assert.match(await call(1, 'tab_list', { lease: a }), /page A/);
+  assert.doesNotMatch(await call(1, 'tab_list', { lease: a }), /page B|human/);
+  // Both call their tab "t1"; the name resolves inside the caller's lease only.
+  assert.equal(await call(1, 'eval', { lease: a, tab: 't1', js: 'document.title' }), 'page A');
+  assert.equal(await call(2, 'eval', { lease: b, tab: 't1', js: 'document.title' }), 'page B');
+  // Raw browser target ids are not an address anyone can use.
+  await assert.rejects(call(1, 'eval', { lease: a, tab: humanTab, js: '1' }), rejectsWith('tab_gone'));
+  await assert.rejects(call(1, 'tab_close', { lease: a, tab: humanTab }), rejectsWith('tab_gone'));
+  // Without an explicit lease a client gets its own, never somebody else's.
+  assert.equal(await call(2, 'eval', { js: 'document.title' }), 'page B');
+  await assert.rejects(call(3, 'eval', { js: '1' }), rejectsWith('no_lease'));
+  await call(1, 'release', { lease: a }); await call(2, 'release', { lease: b });
+  await assert.rejects(call(1, 'tab_list', { lease: a }), rejectsWith('no_lease'));
+});
+
+test('stress: 8 concurrent tasks never bleed into each other or into the human tab', async () => {
+  const N = 8, ROUNDS = 12;
+  const before = (await human.pages()).length;
+  let shotMs = 0;
+  await Promise.all(Array.from({ length: N }, async (_, i) => {
+    const conn = 100 + i, lease = await acquire(conn, `stress-${i}`);
+    await call(conn, 'tab_open', { lease, url: `${site.url}/page?id=${i}` });
+    await call(conn, 'tab_open', { lease, url: `${site.url}/page?id=${i}b` });   // two tabs each
+    await call(conn, 'tab_select', { lease, tab: 't1' });
+    for (let r = 0; r < ROUNDS; r++) {
+      const snap = await call(conn, 'snapshot', { lease, interactive: true });
+      const input = snap.match(/textbox "name" \[ref=(e\d+)\]/)[1], button = snap.match(/button "Add" \[ref=(e\d+)\]/)[1];
+      await call(conn, 'fill', { lease, target: input, value: `w${i}r${r}` });
+      await call(conn, 'click', { lease, target: button });
+    }
+    const log = await call(conn, 'eval', { lease, js: 'document.getElementById("log").textContent' });
+    assert.equal(log, Array.from({ length: ROUNDS }, (_, r) => `w${i}r${r};`).join(''), `task ${i} log corrupted`);
+    assert.equal(await call(conn, 'eval', { lease, js: 'document.title' }), `page ${i}`);
+    assert.equal(await call(conn, 'eval', { lease, tab: 't2', js: 'document.getElementById("log").textContent' }), '', `task ${i} second tab was touched`);
+    const t0 = Date.now(); await call(conn, 'screenshot', { lease, path: path.join(TMP, `shot-${i}.png`) }); shotMs = Math.max(shotMs, Date.now() - t0);
+    assert.ok(fs.statSync(path.join(TMP, `shot-${i}.png`)).size > 2000);
+    if (i === 0) {   // a full-page capture is taller than the viewport one, and the viewport is restored afterwards
+      const h = (f) => fs.readFileSync(f).readUInt32BE(20), inner = () => call(conn, 'eval', { lease, js: 'innerHeight' });
+      const before = await inner();
+      await call(conn, 'eval', { lease, js: 'document.body.style.height = "3000px"' });
+      await call(conn, 'screenshot', { lease, fullPage: true, path: path.join(TMP, 'full.png') });
+      assert.ok(h(path.join(TMP, 'full.png')) > h(path.join(TMP, 'shot-0.png')) * 1.5, 'full page capture is taller');
+      assert.equal(await inner(), before, 'viewport restored after a full page capture');
+    }
+    await call(conn, 'release', { lease });
+  }));
+  await until(async () => (await ours()) === 0, 5000, 'task tabs to finish closing');
+  console.log(`slowest concurrent screenshot: ${shotMs}ms`);
+  const pages = await human.pages();
+  assert.equal(pages.length, before, 'every task tab was cleaned up and nothing else was closed');
+  assert.equal(pages.find((p) => p.targetId === humanTab).url, `${site.url}/page?id=human`, 'the human tab was never navigated');
+  const { sessionId } = await human.send('Target.attachToTarget', { targetId: humanTab, flatten: true });
+  const r = await human.send('Runtime.evaluate', { expression: 'document.getElementById("log").textContent' }, sessionId);
+  assert.equal(r.result.value, '', 'the human tab was never typed into');
+});
+
+test('a tab closed from outside fails explicitly and is never replaced by another tab', async () => {
+  const l = await acquire(1, 'gone');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=keep` });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=doomed` });
+  const doomed = (await human.pages()).find((p) => p.url.endsWith('id=doomed')).targetId;
+  await human.send('Target.closeTarget', { targetId: doomed });
+  await sleep(300);
+  await assert.rejects(call(1, 'eval', { lease: l, js: 'document.title' }), rejectsWith('no_tab'));          // current was t2; not re-pointed at t1
+  await assert.rejects(call(1, 'eval', { lease: l, tab: 't2', js: '1' }), rejectsWith('tab_gone'));
+  assert.equal(await call(1, 'eval', { lease: l, tab: 't1', js: 'document.title' }), 'page keep', 'data output stays exact');
+  assert.match(await call(1, 'tab_list', { lease: l }), /Note: Tab t2 is gone/);
+  await call(1, 'release', { lease: l });
+});
+
+test('refs go stale instead of pointing at a different element', async () => {
+  const l = await acquire(1, 'refs');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  const snap = await call(1, 'snapshot', { lease: l });
+  const ref = snap.match(/link "Next page" \[ref=(e\d+)\]/)[1];
+  assert.match(snap, /iframe .*id=frame/); assert.match(snap, /heading "Page frame"/);    // same-site iframe content is included
+  await call(1, 'fill', { lease: l, target: '#color', value: 'Green' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.getElementById("color").value' }), 'g');
+  await call(1, 'click', { lease: l, target: ref });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'page next');
+  await assert.rejects(call(1, 'click', { lease: l, target: ref }), rejectsWith('stale_ref'));
+  await assert.rejects(call(1, 'click', { lease: l, target: '#nope' }), rejectsWith('not_found'));
+  await call(1, 'back', { lease: l });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'form');
+  await call(1, 'release', { lease: l });
+});
+
+test('popups belong to the lease that opened them and are cleaned up with it', async () => {
+  const l = await acquire(1, 'popup');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await call(1, 'click', { lease: l, target: '#popup' });
+  await until(async () => /t2/.test(await call(1, 'tab_list', { lease: l })), 5000, 'popup adoption');
+  assert.equal(await call(1, 'eval', { lease: l, tab: 't2', js: 'document.title' }), 'page popup');
+  assert.equal(await ours(), 2);
+  await call(1, 'release', { lease: l });
+  await until(async () => (await ours()) === 0, 5000, 'popup cleanup');
+});
+
+test('confirm dialogs block explicitly; alerts never hang a task', async () => {
+  const l = await acquire(1, 'dialogs');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  assert.match(await call(1, 'click', { lease: l, target: '#alert' }), /alert/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'alerted');
+  assert.match(await call(1, 'click', { lease: l, target: '#confirm' }), /confirm dialog opened/);
+  await assert.rejects(call(1, 'snapshot', { lease: l }), rejectsWith('dialog_open'));
+  await call(1, 'dialog', { lease: l, action: 'accept' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'yes');
+  await call(1, 'release', { lease: l });
+});
+
+test('a covered element is reported, not mis-clicked; alternate activation and inspection work', async () => {
+  const l = await acquire(1, 'tricky');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/tricky` });
+  await assert.rejects(call(1, 'click', { lease: l, target: '#covered' }), (e) => e.code === 'obscured' && /modal-backdrop/.test(e.message));
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'tricky', 'the overlay must not have been clicked through');
+  const info = await call(1, 'inspect', { lease: l, target: '#covered' });
+  assert.match(info, /selector: #covered/); assert.match(info, /listeners on element: click/); assert.match(info, /covered by <div#overlay\.modal-backdrop>/); assert.match(info, /role: button/);
+  await call(1, 'click', { lease: l, target: '#covered', via: 'js' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'reached');
+  await call(1, 'eval', { lease: l, js: 'document.getElementById("overlay").remove(); document.title = "tricky"' });
+  await call(1, 'click', { lease: l, target: '#covered', via: 'keyboard' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'reached');
+  await assert.rejects(call(1, 'click', { lease: l, target: '#fake', via: 'keyboard' }), rejectsWith('not_focusable'));
+  assert.match(await call(1, 'snapshot', { lease: l, interactive: true, selectors: true }), /button "Covered" \[ref=e\d+\] sel="#covered"/);
+  const audit = await call(1, 'audit', { lease: l });
+  for (const rule of [/image without alt text/, /control without an accessible name[^]*#icon/, /clickable but not keyboard reachable[^]*#fake/, /heading level skipped/, /no lang attribute/]) assert.match(audit, rule);
+  await call(1, 'release', { lease: l });
+});
+
+test('taking over an open tab is explicit, guarded, and hands the tab back; tasks can see each other\'s activity', async () => {
+  const a = await acquire(1, 'taker'), b = await acquire(2, 'other');
+  // The human's tab is visible in the browser-wide list as free, and can be taken on request.
+  assert.match(await call(1, 'tabs_all', { lease: a }), /free\s+\S.*page human/);
+  assert.match(await call(1, 'tab_take', { lease: a, match: 'id=human' }), /took over t1: page human[^]*left open/);
+  assert.equal(await call(1, 'eval', { lease: a, js: 'document.title' }), 'page human');
+  assert.match(await call(2, 'tabs_all', { lease: b }), /task "taker"\s+\S.*page human/);
+  // A tab another task is using is refused unless stolen on purpose; the loser is told, not silently broken.
+  await assert.rejects(call(2, 'tab_take', { lease: b, match: 'id=human' }), rejectsWith('tab_held'));
+  assert.match(await call(2, 'tab_take', { lease: b, match: 'id=human', steal: true }), /took over t1/);
+  await assert.rejects(call(1, 'eval', { lease: a, tab: 't1', js: '1' }), (e) => e.code === 'tab_gone' && /taken over by task "other"/.test(e.message));
+  // Awareness: same-site warning once, and an activity log that never contains what was typed.
+  const opened = await call(1, 'tab_open', { lease: a, url: `${site.url}/form` });
+  assert.match(opened, /Note: task "other" is also working on 127\.0\.0\.1/);
+  await call(1, 'fill', { lease: a, target: '#name', value: 'hunter2-secret' });
+  assert.doesNotMatch(await call(1, 'navigate', { lease: a, url: `${site.url}/page?id=again` }), /also working on/);
+  const activity = await call(2, 'activity', { lease: b });
+  assert.match(activity, /"taker" on main/); assert.match(activity, /you \("other"\)/);
+  assert.match(activity, /"taker": fill #name \(14 chars\)/); assert.doesNotMatch(activity, /hunter2/);
+  assert.match(await call(9, 'activity', {}), /Active tasks \(2\)/, 'readable without holding a lease');
+  // Releasing hands a borrowed tab back instead of closing it.
+  await call(2, 'release', { lease: b }); await call(1, 'release', { lease: a });
+  await sleep(500);
+  assert.ok((await human.pages()).some((p) => p.targetId === humanTab), 'the human tab survives being taken over and released');
+});
+
+test('devtools: console, network log with bodies, and script injection that survives navigation', async () => {
+  const l = await acquire(1, 'devtools');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/dev` });
+  await call(1, 'wait', { lease: l, text: '', selector: 'title', timeoutMs: 5000 });
+  await until(async () => (await call(1, 'eval', { lease: l, js: 'document.title' })) === 'api true', 5000, 'fetch to finish');
+  const log = await call(1, 'console', { lease: l });
+  assert.match(log, /\[log\] hello dev \{a: 1\}/); assert.match(log, /\[error\] bad thing/); assert.match(log, /\[exception\] Error: boom/);
+  assert.doesNotMatch(await call(1, 'console', { lease: l, level: 'error' }), /hello dev/);
+  const net = await call(1, 'network', { lease: l, filter: '/api' });
+  const id = net.match(/^(r\d+)\s+200\s+POST\s+fetch/m)[1];
+  const detail = await call(1, 'network', { lease: l, id });
+  assert.match(detail, /request body:\npayload-123/); assert.match(detail, /response body:\n\{"ok":true,"secret":"body-marker"\}/); assert.match(detail, /content-type: application\/json/i);
+  assert.match(await call(1, 'network', { lease: l }), /document\s+\S+\s+http.*\/dev/);
+  await call(1, 'inject', { lease: l, js: 'window.__injected = (window.__injected || 0) + 1' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'window.__injected' }), '1');
+  await call(1, 'navigate', { lease: l, url: `${site.url}/page?id=after` });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'window.__injected' }), '1', 'injected script ran again on the new page');
+  await call(1, 'inject', { lease: l, remove: true });
+  await call(1, 'reload', { lease: l });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'String(window.__injected)' }), 'undefined');
+  await call(1, 'release', { lease: l });
+});
+
+test('security policy: blocked sites, URL schemes, hidden credentials, strict arguments, take-over switch', async () => {
+  const host = new URL(site.url).hostname;
+  const strict = new Broker(cfg({ blockedSites: ['blocked.example'], allowTakeover: false }));
+  const s = (name, p) => dispatch(strict, 1, name, p).then((r) => r.text);
+  const l = (await dispatch(strict, 1, 'acquire', { task: 'policy' })).lease;
+  await assert.rejects(s('tab_open', { lease: l, url: 'https://www.blocked.example/login' }), rejectsWith('blocked_site'));
+  await assert.rejects(s('tab_open', { lease: l, url: 'chrome://settings' }), rejectsWith('blocked_url'));
+  strict.cfg.allowBrowserPages = true;                                                // a setting, not a wall
+  assert.match(await s('tab_open', { lease: l, url: 'chrome://version' }), /chrome:\/\/version/);
+  strict.cfg.allowBrowserPages = false;
+  await s('tab_open', { lease: l, url: `${site.url}/dev` });
+  await assert.rejects(s('navigate', { lease: l, url: 'javascript:alert(1)' }), rejectsWith('blocked_url'));
+  await assert.rejects(s('navigate', { lease: l, url: 'blocked.example' }), rejectsWith('blocked_site'));
+  await assert.rejects(s('tab_take', { lease: l, match: 'id=human' }), rejectsWith('takeover_disabled'));
+  await assert.rejects(s('click', { lease: l, target: { evil: 1 } }), rejectsWith('bad_args'));
+  await assert.rejects(s('click', { lease: l, target: 'a', nonsense: true }), rejectsWith('bad_args'));
+  await assert.rejects(s('click', { lease: l, target: 'a', via: 'telepathy' }), rejectsWith('bad_args'));
+  // Credentials sent with a request are reported as present but not shown.
+  await s('eval', { lease: l, js: `fetch('/api', { headers: { Authorization: 'Bearer super-secret-token' } }).then((r) => r.text())` });
+  const id = (await s('network', { lease: l, filter: '/api' })).match(/^(r\d+)\s+200\s+GET/m)[1];
+  const detail = await s('network', { lease: l, id });
+  assert.match(detail, /Authorization: \(hidden, 25 chars\)/i); assert.doesNotMatch(detail, /super-secret-token/);
+  await strict.shutdown();
+  // A tab that drifts onto a blocked site can be navigated away from but not acted on.
+  const drift = new Broker(cfg({ blockedSites: [host] }));
+  const d = (await dispatch(drift, 1, 'acquire', { task: 'drift' })).lease;
+  await dispatch(drift, 1, 'tab_open', { lease: d });
+  drift.cfg.blockedSites = [];
+  await dispatch(drift, 1, 'navigate', { lease: d, url: `${site.url}/form` });
+  drift.cfg.blockedSites = [host];
+  await assert.rejects(dispatch(drift, 1, 'snapshot', { lease: d }), rejectsWith('blocked_site'));
+  await assert.rejects(dispatch(drift, 1, 'eval', { lease: d, js: 'document.cookie' }), rejectsWith('blocked_site'));
+  await dispatch(drift, 1, 'navigate', { lease: d, url: 'about:blank' });
+  await drift.shutdown();
+});
+
+test('audit log: every call is recorded with its outcome; passwords and lease ids are not', async () => {
+  const file = path.join(process.env.TABHARBOR_HOME, 'audit.log');
+  const mark = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').length : 0;
+  const l = await acquire(1, 'audited');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await call(1, 'snapshot', { lease: l, interactive: true });                       // read-only work is logged too
+  await call(1, 'fill', { lease: l, target: '#name', value: 'Ada Lovelace' });
+  await call(1, 'fill', { lease: l, target: '#pw', value: 'correct-horse-battery' });
+  await call(1, 'eval', { lease: l, js: 'document.getElementById("pw").focus()' });
+  await call(1, 'type', { lease: l, text: 'typed-secret' });
+  await assert.rejects(call(1, 'click', { lease: l, target: '#nope' }), rejectsWith('not_found'));
+  await assert.rejects(call(1, 'navigate', { lease: l, url: 'chrome://settings' }), rejectsWith('blocked_url'));
+  await call(1, 'release', { lease: l });
+  const text = fs.readFileSync(file, 'utf8').slice(mark), rows = text.trim().split('\n').map((x) => JSON.parse(x));
+  const tools = rows.filter((r) => r.task === 'audited').map((r) => r.event || `${r.tool}:${r.ok ? 'ok' : r.error}`);
+  assert.deepEqual(tools, ['lease acquired', 'acquire:ok', 'tab_open:ok', 'snapshot:ok', 'fill:ok', 'fill:ok', 'eval:ok', 'type:ok', 'click:not_found', 'navigate:blocked_url', 'lease ended', 'release:ok']);
+  assert.match(text, /"value":"Ada Lovelace"/, 'ordinary input is recorded in full');
+  assert.match(text, /"value":"\(password field, 21 chars\)"/); assert.match(text, /"text":"\(password field, 12 chars\)"/);
+  assert.doesNotMatch(text, /correct-horse|typed-secret/, 'password text never reaches the log');
+  assert.doesNotMatch(text, new RegExp(l), 'full lease ids are credentials and are not logged');
+  assert.ok(rows.every((r) => r.at && (r.event || typeof r.ms === 'number')));
+  const fillRow = rows.find((r) => r.tool === 'fill');
+  assert.equal(fillRow.tab, 't1'); assert.match(fillRow.url, /\/form$/);
+});
+
+// Several profiles in one running Chrome need real windows, so this runs only with TH_HEADED=1.
+test('two profiles open in the same Chrome: each task works in the profile it asked for', { skip: !process.env.TH_HEADED }, async () => {
+  spawn(findChrome(), [`--user-data-dir=${profileDir('main')}`, '--profile-directory=Profile 2', 'about:blank'], { detached: true, stdio: 'ignore' }).unref();
+  const localState = path.join(profileDir('main'), 'Local State');
+  await until(() => { try { return 'Profile 2' in JSON.parse(fs.readFileSync(localState, 'utf8')).profile.info_cache; } catch { return false; } }, 30000, 'Chrome to register the second profile');
+  await assert.rejects(acquire(1, 'nope', { profile: 'No Such Profile' }), rejectsWith('unknown_profile'));
+  const first = await acquire(1, 'in-default', { profile: 'Default' }), second = await acquire(2, 'in-second', { profile: 'Profile 2' });
+  await call(1, 'tab_open', { lease: first, url: `${site.url}/cookie` });
+  await call(1, 'eval', { lease: first, js: 'document.cookie = "who=default-profile; path=/"' });
+  assert.match(await call(2, 'tab_open', { lease: second, url: `${site.url}/cookie` }), /opened t1/);
+  assert.equal(await call(2, 'eval', { lease: second, js: 'document.title' }), 'none', 'the second profile has its own cookies');
+  await call(2, 'eval', { lease: second, js: 'document.cookie = "who=second-profile; path=/"' });
+  await call(1, 'reload', { lease: first }); await call(2, 'reload', { lease: second });
+  assert.equal(await call(1, 'eval', { lease: first, js: 'document.title' }), 'who=default-profile');
+  assert.equal(await call(2, 'eval', { lease: second, js: 'document.title' }), 'who=second-profile');
+  const all = await call(1, 'tabs_all', { lease: first });
+  assert.match(all, /you \(t1\)\s+\S.*who=default-profile/); assert.match(all, /task "in-second"\s+\S.*who=second-profile/);
+  assert.match(await call(2, 'activity', { lease: second }), /you \("in-second"\) on main \/ /);
+  await call(1, 'release', { lease: first }); await call(2, 'release', { lease: second });
+});
+
+test('report_problem stores the description together with the task\'s recent audited actions', async () => {
+  const file = path.join(process.env.TABHARBOR_HOME, 'problems.md');
+  const l = await acquire(1, 'reporter');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await assert.rejects(call(1, 'click', { lease: l, target: '#nope' }), rejectsWith('not_found'));
+  assert.match(await call(1, 'report_problem', { lease: l, what: 'click said not_found for a button I can see', expected: 'the click to work' }), /recorded in/);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /task: reporter/); assert.match(text, /\*\*What happened:\*\* click said not_found/); assert.match(text, /\*\*Expected:\*\* the click to work/);
+  assert.match(text, /click target="#nope".*→ not_found/, 'the failing action is in the attached trail');
+  await call(1, 'release', { lease: l });
+});
+
+test('abandoned leases are reclaimed: idle timeout, dead owner process, vanished client', async () => {
+  const idle = await acquire(1, 'idle', { ttlMinutes: 0.02 });                       // 1.2 s
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
+  const owned = await acquire(null, 'owned', { ownerPid: child.pid });
+  const client = await acquire(77, 'client');
+  for (const [c, l] of [[1, idle], [null, owned], [77, client]]) await call(c, 'tab_open', { lease: l, url: `${site.url}/page?id=x` });
+  assert.equal(await ours(), 3);
+  child.kill();
+  broker.clientGone(77);
+  await until(() => broker.leases.size === 0, 15000, 'all three leases reclaimed');
+  await until(async () => (await ours()) === 0, 5000, 'their tabs closed');
+  await assert.rejects(call(1, 'tab_list', { lease: idle }), rejectsWith('no_lease'));
+});
+
+test('a busy lease is not expired mid-command, and the tab limit holds', async () => {
+  const l = await acquire(1, 'busy', { ttlMinutes: 0.02 });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=busy` });
+  await call(1, 'wait', { lease: l, ms: 7000 });                                       // far longer than the ttl
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'page busy');
+  await call(1, 'release', { lease: l });
+  const small = new Broker(cfg({ maxTabsPerLease: 2 }));
+  const s = (await dispatch(small, 1, 'acquire', { task: 'limit' })).lease;
+  await dispatch(small, 1, 'tab_open', { lease: s }); await dispatch(small, 1, 'tab_open', { lease: s });
+  await assert.rejects(dispatch(small, 1, 'tab_open', { lease: s }), rejectsWith('tab_limit'));
+  await small.shutdown();
+});
+
+test('isolated leases get clean, mutually separate sessions and leave nothing behind', async () => {
+  const a = await acquire(1, 'iso-a', { browser: 'isolated' }), b = await acquire(2, 'iso-b', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: a, url: `${site.url}/cookie` });
+  await call(1, 'eval', { lease: a, js: 'document.cookie = "who=a; path=/"' });
+  await call(1, 'reload', { lease: a });
+  assert.equal(await call(1, 'eval', { lease: a, js: 'document.title' }), 'who=a');
+  await call(2, 'tab_open', { lease: b, url: `${site.url}/cookie` });
+  assert.equal(await call(2, 'eval', { lease: b, js: 'document.title' }), 'none', 'second isolated lease must not see the first one\'s cookies');
+  const dir = broker.status().browsers.find((x) => x.name === 'isolated') && fs.readdirSync(path.dirname(TMP)).filter((n) => n.startsWith('tabharbor-iso-'));
+  assert.ok(dir.length >= 1);
+  assert.equal((await human.pages()).some((p) => p.url.endsWith('/cookie')), false, 'isolated tabs do not appear in the shared browser');
+  await call(1, 'release', { lease: a });
+  assert.equal(await call(2, 'eval', { lease: b, js: 'document.title' }), 'none', 'releasing one isolated lease leaves the other running');
+  await call(2, 'release', { lease: b });
+  assert.equal(broker.status().browsers.some((x) => x.name === 'isolated'), false);
+  await until(() => !fs.readdirSync(path.dirname(TMP)).some((n) => dir.includes(n)), 8000, 'isolated profile dir removed');
+});
+
+test('concurrent first use launches a profile exactly once; a browser restart is survived', async () => {
+  const leases = await Promise.all(Array.from({ length: 6 }, (_, i) => acquire(200 + i, `launch-${i}`, { browser: 'second' })));
+  const o = await outsider(wsOf('second'));
+  await Promise.all(leases.map((l, i) => call(200 + i, 'tab_open', { lease: l, url: `${site.url}/page?id=${i}` })));
+  assert.equal((await o.pages()).filter((p) => p.url.includes('/page?id=')).length, 6, 'all six tasks share the one browser that was launched');
+  // The browser goes away underneath them.
+  o.send('Browser.close').catch(() => {});
+  await until(() => !broker.status().browsers.find((b) => b.name === 'second').connected, 10000, 'disconnect noticed');
+  await assert.rejects(call(200, 'eval', { lease: leases[0], js: '1' }), rejectsWith('no_tab'));
+  assert.equal(broker.leases.size, 6, 'leases survive a browser restart; only their tabs are gone');
+  await until(() => !isLocked(profileDir('second')), 10000, 'old chrome fully exited');
+  assert.match(await call(200, 'tab_open', { lease: leases[0], url: `${site.url}/page?id=back` }), /page back/);   // relaunches on demand
+  await Promise.all(leases.map((l, i) => call(200 + i, 'release', { lease: l })));
+});
+
+test('a profile already open without debugging is refused, not launched a second time', async () => {
+  const dir = profileDir('busy');
+  fs.mkdirSync(dir, { recursive: true });
+  const chrome = spawn(findChrome(), [`--user-data-dir=${dir}`, '--no-first-run', ...CHROME_ARGS, 'about:blank'], { stdio: 'ignore' });
+  await until(() => isLocked(dir), 15000, 'plain chrome to start');
+  const b = new Broker(cfg({ browsers: { main: { userDataDir: dir, args: CHROME_ARGS } } }));
+  await assert.rejects(dispatch(b, 1, 'acquire', { task: 'x' }), rejectsWith('profile_in_use'));
+  assert.equal(b.leases.size, 0);
+  await b.shutdown(); chrome.kill();
+  await until(() => !isLocked(dir), 10000, 'plain chrome to exit');
+});
+
+function isLocked(dir) {
+  if (process.platform !== 'win32') { try { fs.readlinkSync(path.join(dir, 'SingletonLock')); return true; } catch { return false; } }
+  const lock = path.join(dir, 'lockfile');
+  if (!fs.existsSync(lock)) return false;
+  try { fs.closeSync(fs.openSync(lock, 'r+')); return false; } catch { return true; }
+}

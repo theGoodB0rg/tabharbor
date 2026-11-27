@@ -1,0 +1,218 @@
+// Finds, launches and connects to a Chrome. Holds at most ONE browser-level connection per browser, shared by
+// every task: that keeps Chrome's "Allow remote debugging" prompt to once per browser run instead of once per agent.
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { Cdp } from './cdp.js';
+import { Err } from './errors.js';
+import { defaultChromeUserDataDir, findChrome } from './config.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+function portOpen(port) {
+  return new Promise((resolve) => {
+    const s = net.connect({ port, host: '127.0.0.1' });
+    const done = (v) => { s.destroy(); resolve(v); };
+    s.once('connect', () => done(true)); s.once('error', () => done(false)); s.setTimeout(1500, () => done(false));
+  });
+}
+
+/** Chrome writes "<port>\n<browser ws path>" here while remote debugging is on. */
+function readActivePort(userDataDir) {
+  try {
+    const [port, wsPath] = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+    return Number(port) ? { port: Number(port), wsPath: wsPath || '/devtools/browser' } : null;
+  } catch { return null; }
+}
+
+/** True when some Chrome process currently owns this user data dir. */
+function profileInUse(userDataDir) {
+  if (process.platform === 'win32') {
+    const lock = path.join(userDataDir, 'lockfile');
+    if (!fs.existsSync(lock)) return false;
+    try { fs.closeSync(fs.openSync(lock, 'r+')); return false; } catch { return true; }  // Chrome holds it open exclusively
+  }
+  try {
+    const pid = Number(fs.readlinkSync(path.join(userDataDir, 'SingletonLock')).split('-').pop());
+    process.kill(pid, 0); return true;
+  } catch { return false; }
+}
+
+/** Describe a configured browser without connecting to it (so it never triggers Chrome's Allow prompt). */
+export async function probe(cfg) {
+  if (cfg.endpoint) return { state: 'endpoint', detail: cfg.endpoint };
+  const active = cfg.userDataDir && readActivePort(cfg.userDataDir);
+  if (active && await portOpen(active.port)) return { state: 'ready', detail: `debugging on port ${active.port}` };
+  if (cfg.port && await portOpen(cfg.port)) return { state: 'ready', detail: `debugging on port ${cfg.port}` };
+  if (!cfg.userDataDir) return { state: 'down', detail: `nothing listening on port ${cfg.port}` };
+  const isDefault = samePath(cfg.userDataDir, defaultChromeUserDataDir());
+  if (profileInUse(cfg.userDataDir)) return { state: 'blocked', detail: 'Chrome is running on this profile without remote debugging' + (isDefault ? ' (enable it at chrome://inspect/#remote-debugging)' : ' (close it; it will be relaunched with debugging)') };
+  return isDefault ? { state: 'down', detail: 'Chrome is not running (start it and enable chrome://inspect/#remote-debugging)' }
+    : { state: 'launchable', detail: 'not running; will be launched on first use' };
+}
+
+export class Browser {
+  #connecting = null;
+  cdp = null;
+  isolated = false;
+
+  /** @param {string} name @param {object} cfg browser entry from config @param {object} globalCfg */
+  constructor(name, cfg, globalCfg) { this.name = name; this.cfg = cfg; this.globalCfg = globalCfg; }
+
+  /** Concurrent callers share one attempt, so a profile can never be launched or attached twice at once. */
+  ensure() {
+    if (this.cdp && !this.cdp.closed) return Promise.resolve(this.cdp);
+    this.#connecting ||= this.#connect().finally(() => { this.#connecting = null; });
+    return this.#connecting;
+  }
+
+  async #connect() {
+    const wsUrl = await this.#endpoint();
+    const cdp = await Cdp.connect(wsUrl);
+    await cdp.send('Target.setDiscoverTargets', { discover: true });
+    this.cdp = cdp; this.wsUrl = wsUrl;
+    return cdp;
+  }
+
+  async #endpoint() {
+    const { cfg } = this;
+    if (cfg.endpoint) return cfg.endpoint;
+    const active = cfg.userDataDir && readActivePort(cfg.userDataDir);
+    if (active && await portOpen(active.port)) return `ws://127.0.0.1:${active.port}${active.wsPath}`;
+    if (cfg.port && await portOpen(cfg.port)) return await this.#wsFromPort(cfg.port);
+    if (!cfg.userDataDir || cfg.launch === false) throw new Err('browser_not_running', `Browser "${this.name}" is not reachable${cfg.port ? ` on port ${cfg.port}` : ''} and is not configured to be launched.`);
+    return this.#launch();
+  }
+
+  async #wsFromPort(port) {
+    try { return (await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) })).json()).webSocketDebuggerUrl; }
+    catch { return `ws://127.0.0.1:${port}/devtools/browser`; }   // Chrome's opt-in debugging mode serves no HTTP endpoints
+  }
+
+  async #launch() {
+    const { cfg } = this;
+    const dir = cfg.userDataDir;
+    if (profileInUse(dir)) {
+      throw new Err('profile_in_use', `Chrome is already running on "${dir}" without remote debugging, so browser "${this.name}" cannot be attached and will not be launched a second time. `
+        + (samePath(dir, defaultChromeUserDataDir())
+          ? 'In that Chrome open chrome://inspect/#remote-debugging and turn on "Allow remote debugging for this browser instance", then retry.'
+          : 'Close that Chrome window and retry; it will be started with debugging enabled.'));
+    }
+    if (samePath(dir, defaultChromeUserDataDir())) {
+      throw new Err('browser_not_running', `Your main Chrome is not running. Chrome refuses a debugging port on its default profile, so start Chrome yourself, open chrome://inspect/#remote-debugging, enable remote debugging, then retry.`);
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    fs.rmSync(path.join(dir, 'DevToolsActivePort'), { force: true });
+    const args = [`--user-data-dir=${dir}`, `--remote-debugging-port=${cfg.port || 0}`, '--no-first-run', '--no-default-browser-check'];
+    if (cfg.profileDirectory) args.push(`--profile-directory=${cfg.profileDirectory}`);
+    if (this.isolated) args.push('--disable-extensions', '--disable-sync', '--no-default-browser-check', '--disable-features=Translate');
+    if (this.isolated && this.globalCfg.isolated.headless) args.push('--headless=new', '--window-size=1280,900');
+    args.push(...(cfg.args || []), 'about:blank');
+    // The shared browser is the user's: it is detached so it outlives this daemon. Only the isolated one is ours.
+    this.process = spawn(findChrome(this.globalCfg.chromePath), args, { detached: !this.isolated, stdio: 'ignore' });
+    this.process.on('error', () => {});
+    if (!this.isolated) this.process.unref();
+    for (let i = 0; i < 300; i++) {   // a large real profile can take well over 20 s to come up cold
+      await sleep(200);
+      const active = readActivePort(dir);
+      if (active && await portOpen(active.port)) return `ws://127.0.0.1:${active.port}${active.wsPath}`;
+    }
+    throw new Err('launch_failed', `Chrome for "${this.name}" did not open a debugging port within 60s.`);
+  }
+
+  // ---- profiles inside one Chrome ---------------------------------------------------------------------------
+  // One Chrome process serves every profile of its user data dir, and one connection sees all their tabs. Chrome
+  // only lets the protocol create tabs in the profile it started with; other profiles are reached through
+  // Chrome's own launcher (see openInProfile).
+
+  /** Profiles Chrome knows in this user data dir: [{ folder: "Profile 4", name: "Vera" }]. */
+  profiles() {
+    try {
+      const cache = JSON.parse(fs.readFileSync(path.join(this.cfg.userDataDir, 'Local State'), 'utf8')).profile.info_cache;
+      return Object.entries(cache).map(([folder, v]) => ({ folder, name: v.name || folder }));
+    } catch { return []; }
+  }
+
+  /** Folder for a profile given by display name or folder name. Unknown or ambiguous names are an error. */
+  resolveProfile(wanted) {
+    const all = this.profiles(), w = String(wanted).toLowerCase();
+    const hits = all.filter((p) => p.folder.toLowerCase() === w || p.name.toLowerCase() === w);
+    if (hits.length !== 1) throw new Err('unknown_profile', `${hits.length ? 'More than one profile is' : 'No profile is'} called "${wanted}" in browser "${this.name}". Profiles: ${all.map((p) => `${p.name} (${p.folder})`).join(', ') || 'none found'}`);
+    return hits[0].folder;
+  }
+
+  // Which Chrome context is which profile. Learned per connection, because context ids change when Chrome restarts.
+  #contexts = new Map(); #contextsFor = null;
+  contextMap(cdp) { if (this.#contextsFor !== cdp) { this.#contexts = new Map(); this.#contextsFor = cdp; } return this.#contexts; }
+
+  /** Profile folder a tab is in, or null if it cannot be told. */
+  async profileOfTarget(cdp, targetId) {
+    const map = this.contextMap(cdp);
+    const ctx = (await cdp.send('Target.getTargetInfo', { targetId })).targetInfo.browserContextId;
+    if (!map.has(ctx)) await this.#identifyCurrent(cdp);
+    return map.get(ctx) ?? null;
+  }
+
+  /** Ask Chrome which profile new tabs currently land in: a chrome://version tab reports its own profile path. */
+  async #identifyCurrent(cdp) {
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'chrome://version', background: true });
+    try {
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      let value = '';
+      for (let i = 0; i < 20 && !value; i++) {
+        await sleep(150);
+        value = (await cdp.send('Runtime.evaluate', { expression: 'document.getElementById("profile_path")?.textContent || ""', returnByValue: true }, sessionId).catch(() => null))?.result?.value || '';
+      }
+      const ctx = (await cdp.send('Target.getTargetInfo', { targetId })).targetInfo.browserContextId;
+      if (value.trim()) this.contextMap(cdp).set(ctx, path.basename(value.trim()));
+    } finally { cdp.send('Target.closeTarget', { targetId }).catch(() => {}); }
+  }
+
+  /** Display name of the profile a context belongs to, when it has been learned. */
+  profileName(cdp, ctx) {
+    const folder = this.contextMap(cdp).get(ctx);
+    return folder ? this.profiles().find((p) => p.folder === folder)?.name || folder : '';
+  }
+  /** Ask the running Chrome to open `url` in a given profile. It appears as a new tab in that profile's window. */
+  openInProfile(folder, url) {
+    const child = spawn(findChrome(this.globalCfg.chromePath), [`--user-data-dir=${this.cfg.userDataDir}`, `--profile-directory=${folder}`, url], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {}); child.unref();
+  }
+
+  disconnect() { this.cdp?.close(); this.cdp = null; }
+}
+
+/** A throwaway Chrome with an empty temp profile. Each lease gets its own incognito-style context inside it. */
+export class IsolatedBrowser extends Browser {
+  isolated = true;
+  constructor(globalCfg) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabharbor-iso-'));
+    super('isolated', { userDataDir: dir }, globalCfg);
+  }
+  async destroy() {
+    const dir = this.cfg.userDataDir;
+    try { await this.cdp?.send('Browser.close', {}, undefined, 3000); } catch {}
+    this.disconnect();
+    try { this.process?.kill(); } catch {}
+    await removeDir(dir);
+  }
+}
+
+/** Shut down a leftover isolated Chrome from a daemon that died, identified by its own temp profile dir. */
+export async function reapIsolated(dir) {
+  if (!path.basename(dir).startsWith('tabharbor-iso-')) return;
+  const active = readActivePort(dir);
+  if (active && await portOpen(active.port)) {
+    try { const cdp = await Cdp.connect(`ws://127.0.0.1:${active.port}${active.wsPath}`, 3000); await cdp.send('Browser.close', {}, undefined, 3000).catch(() => {}); cdp.close(); } catch {}
+  }
+  await removeDir(dir);
+}
+
+async function removeDir(dir) {
+  for (let i = 0; i < 20; i++) {   // Chrome releases its files a moment after exiting
+    try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch { await sleep(250); }
+  }
+}

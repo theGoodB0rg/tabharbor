@@ -1,0 +1,79 @@
+// Shared test scaffolding: a private state dir, a local fixture site, and an independent "outsider" CDP client
+// that plays the human / a foreign tool so tests can check nothing outside a lease is ever touched.
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+export const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'tabharbor-test-'));
+process.env.TABHARBOR_HOME = path.join(TMP, 'home');
+fs.mkdirSync(process.env.TABHARBOR_HOME, { recursive: true });
+
+// Headless by default so the suite can run unattended; TH_HEADED=1 exercises real background-tab behaviour.
+export const CHROME_ARGS = process.env.TH_HEADED ? [] : ['--headless=new'];
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const profileDir = (name) => path.join(TMP, 'profiles', name);
+
+const PAGES = {
+  '/page': (q) => `<title>page ${q.id}</title><h1>Page ${q.id}</h1>
+    <input id="in" aria-label="name"><button id="add" onclick="log.textContent += document.getElementById('in').value + ';'">Add</button>
+    <pre id="log"></pre>`,
+  '/form': () => `<title>form</title>
+    <input id="name" aria-label="Name"><input id="pw" type="password" aria-label="Password"><select id="color" aria-label="Color"><option value="r">Red</option><option value="g">Green</option></select>
+    <input type="checkbox" id="agree" aria-label="Agree">
+    <a id="next" href="/page?id=next">Next page</a>
+    <a id="popup" href="/page?id=popup" target="_blank">Open popup</a>
+    <button id="confirm" onclick="document.title = confirm('sure?') ? 'yes' : 'no'">Ask</button>
+    <button id="alert" onclick="alert('hi'); document.title = 'alerted'">Alert</button>
+    <iframe src="/page?id=frame" title="inner"></iframe>`,
+  '/tricky': () => `<title>tricky</title><h1>Tricky</h1><h3>Skipped level</h3>
+    <button id="covered" onclick="document.title = 'reached'">Covered</button>
+    <div id="overlay" class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.2)"></div>
+    <div id="fake" onclick="document.title = 'fake clicked'" style="cursor:pointer">Fake button</div>
+    <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
+    <button id="icon"></button>`,
+  '/dev': () => `<title>dev</title><script>console.log('hello dev', {a: 1}); console.error('bad thing');
+    fetch('/api?q=1', { method: 'POST', body: 'payload-123' }).then((r) => r.json()).then((j) => { document.title = 'api ' + j.ok; });
+    setTimeout(() => { throw new Error('boom'); }, 0);</script>`,
+  '/api': () => '{"ok":true,"secret":"body-marker"}',
+  '/cookie': () => `<title>cookie</title><script>document.title = document.cookie || 'none'</script>`,
+};
+
+export function startSite() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://x');
+      const page = PAGES[u.pathname];
+      res.writeHead(page ? 200 : 404, { 'content-type': u.pathname === '/api' ? 'application/json' : 'text/html' });
+      res.end(!page ? 'not found' : u.pathname === '/api' ? page() : '<!doctype html>' + page(Object.fromEntries(u.searchParams)));
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() }));
+  });
+}
+
+/** A second, unrelated browser-level client on the same Chrome. */
+export async function outsider(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  let id = 0; const pending = new Map();
+  ws.onmessage = (m) => { const msg = JSON.parse(m.data); const p = pending.get(msg.id); if (p) { pending.delete(msg.id); msg.error ? p.j(new Error(msg.error.message)) : p.r(msg.result); } };
+  const send = (method, params = {}, sessionId) => new Promise((r, j) => { pending.set(++id, { r, j }); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+  return {
+    send,
+    pages: async () => (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page'),
+    open: async (url) => (await send('Target.createTarget', { url })).targetId,
+    close: () => ws.close(),
+  };
+}
+
+export async function until(fn, ms = 10000, label = 'condition') {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await sleep(100);
+  }
+}
+
+export function cleanupTmp() { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {} }
