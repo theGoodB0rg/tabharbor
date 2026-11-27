@@ -34,11 +34,36 @@ export class Audit {
     fs.appendFileSync(problemsFile, entry, { mode: 0o600 });
   }
 
-  /** Last `n` entries, optionally for one task, formatted for a person. */
-  static read(file, { n = 50, task } = {}) {
+  static rows(file) {
     let lines = [];
     for (const f of [file + '.1', file]) { try { lines.push(...fs.readFileSync(f, 'utf8').split('\n').filter(Boolean)); } catch {} }
-    let rows = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    return lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  }
+
+  /** Per-tool efficiency and reliability, aggregated from the whole audit log. The evidence for judging trade-offs. */
+  static stats(file) {
+    const calls = Audit.rows(file).filter((r) => r.tool && !r.event);
+    if (!calls.length) return 'no calls recorded yet';
+    const by = new Map();
+    for (const r of calls) {
+      const s = by.get(r.tool) || { n: 0, errors: 0, ms: [], tokens: [] };
+      s.n++; if (!r.ok) s.errors++;
+      if (typeof r.ms === 'number') s.ms.push(r.ms);
+      if (typeof r.outTokens === 'number') s.tokens.push(r.outTokens);
+      by.set(r.tool, s);
+    }
+    const med = (a) => (a.length ? a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)] : 0);
+    const sum = (a) => a.reduce((x, y) => x + y, 0);
+    const head = `${'tool'.padEnd(16)}${'calls'.padStart(7)}${'err%'.padStart(7)}${'med ms'.padStart(8)}${'med tok'.padStart(9)}${'tok total'.padStart(11)}`;
+    const body = [...by.entries()].sort((a, b) => sum(b[1].tokens) - sum(a[1].tokens)).map(([tool, s]) =>
+      `${tool.padEnd(16)}${String(s.n).padStart(7)}${(s.errors / s.n * 100).toFixed(0).padStart(6)}%${String(med(s.ms)).padStart(8)}${String(med(s.tokens)).padStart(9)}${String(sum(s.tokens)).padStart(11)}`);
+    const totTok = sum(calls.map((r) => r.outTokens || 0));
+    return `${calls.length} calls, ${new Set(calls.map((r) => r.task)).size} tasks, ~${totTok} output tokens total\n\n${head}\n${body.join('\n')}`;
+  }
+
+  /** Last `n` entries, optionally for one task, formatted for a person. */
+  static read(file, { n = 50, task } = {}) {
+    let rows = Audit.rows(file);
     if (task) rows = rows.filter((r) => r.task === task);
     return rows.slice(-n).map((r) => {
       const head = `${r.at.replace('T', ' ').slice(0, 19)}  ${(r.task || '-').padEnd(18)} `;

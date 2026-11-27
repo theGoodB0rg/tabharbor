@@ -36,18 +36,27 @@ const PAGES = {
     fetch('/api?q=1', { method: 'POST', body: 'payload-123' }).then((r) => r.json()).then((j) => { document.title = 'api ' + j.ok; });
     setTimeout(() => { throw new Error('boom'); }, 0);</script>`,
   '/api': () => '{"ok":true,"secret":"body-marker"}',
+  '/records': () => '[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"},{"id":3,"name":"Cy"}]',
   '/cookie': () => `<title>cookie</title><script>document.title = document.cookie || 'none'</script>`,
+  // /parent embeds an iframe whose src is given as ?src=… (used cross-origin: localhost parent, 127.0.0.1 child).
+  '/parent': (q) => `<title>parent</title><h1>Parent</h1><iframe src="${q.src}" title="payment" style="width:400px;height:200px"></iframe>`,
+  '/inner': () => `<title>inner</title><h2>Inner frame</h2><input id="card" aria-label="Card number"><button id="pay" onclick="document.title='paid'">Pay now</button>`,
 };
+const JSON_PATHS = new Set(['/api', '/records', '/echo']);
 
 export function startSite() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const u = new URL(req.url, 'http://x');
+      // /echo reflects the request headers so tests can confirm a per-lease header arrived.
+      if (u.pathname === '/echo') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(req.headers)); }
       const page = PAGES[u.pathname];
-      res.writeHead(page ? 200 : 404, { 'content-type': u.pathname === '/api' ? 'application/json' : 'text/html' });
-      res.end(!page ? 'not found' : u.pathname === '/api' ? page() : '<!doctype html>' + page(Object.fromEntries(u.searchParams)));
+      const json = JSON_PATHS.has(u.pathname);
+      res.writeHead(page ? 200 : 404, { 'content-type': json ? 'application/json' : 'text/html' });
+      res.end(!page ? 'not found' : json ? page() : '<!doctype html>' + page(Object.fromEntries(u.searchParams)));
     });
-    server.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() }));
+    // Bound to all loopback via 0.0.0.0 so both 127.0.0.1 and localhost (a different site, hence an OOPIF) reach it.
+    server.listen(0, '0.0.0.0', () => { const p = server.address().port; resolve({ url: `http://127.0.0.1:${p}`, altUrl: `http://localhost:${p}`, close: () => server.close() }); });
   });
 }
 

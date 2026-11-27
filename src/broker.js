@@ -9,7 +9,7 @@ import { Tab } from './tab.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HOME, JOURNAL_FILE } from './config.js';
 import { Audit } from './audit.js';
-import { checkUrl } from './policy.js';
+import { checkUrl, parseHeader } from './policy.js';
 
 export class Broker {
   leases = new Map();          // leaseId -> lease
@@ -30,7 +30,7 @@ export class Broker {
   }
 
   // ---- leases -----------------------------------------------------------------------------------------------
-  async acquire({ task, browser, profile, ttlMinutes, ownerPid } = {}, connId = null) {
+  async acquire({ task, browser, profile, ttlMinutes, ownerPid, allowedSites, rateLimitPerMin, header } = {}, connId = null) {
     if (!task || typeof task !== 'string') throw new Err('bad_args', 'acquire needs a short task name.');
     const name = browser || this.cfg.defaultBrowser;
     if (name !== 'isolated' && !this.#browsers.has(name)) {
@@ -40,6 +40,10 @@ export class Broker {
       id: randomBytes(9).toString('base64url'), task: task.slice(0, 80), browser: name, connId, ownerPid: Number(ownerPid) || null,
       ttlMs: (Number(ttlMinutes) || this.cfg.leaseTtlMinutes) * 60000, created: Date.now(), used: Date.now(),
       tabs: new Map(), current: null, seq: 0, notes: [], contextId: null, busy: 0, profile: null, profileLabel: null,
+      // Optional per-task scope: confine to these hosts, cap request rate, tag every request with a header.
+      allowed: Array.isArray(allowedSites) ? allowedSites.map((s) => String(s).toLowerCase()) : null,
+      rate: rateLimitPerMin > 0 ? { perMin: Number(rateLimitPerMin), burst: 1, tokens: 1, last: Date.now() } : null,
+      header: parseHeader(header),
     };
     this.leases.set(lease.id, lease);
     try {   // fail now, explicitly, rather than on the first real command
@@ -147,6 +151,7 @@ export class Broker {
       const tab = new Tab(cdp, targetId, sessionId);
       tab.borrowed = borrowed;
       await tab.init();
+      if (lease.header) { await cdp.send('Network.enable', {}, sessionId).catch(() => {}); await cdp.send('Network.setExtraHTTPHeaders', { headers: lease.header }, sessionId).catch(() => {}); }
       if (!this.leases.has(lease.id)) throw new Err('no_lease', 'The lease was released while the tab was opening.');
       lease.tabs.set(name, tab);
       return { name, tab };

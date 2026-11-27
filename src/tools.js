@@ -3,8 +3,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Err } from './errors.js';
-import { checkArgs, checkUrl } from './policy.js';
+import { checkArgs, checkScope, checkUrl, rateWait } from './policy.js';
 import { Audit } from './audit.js';
+import { toText } from './format.js';
+import * as extras from './extras.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 
 const S = { type: 'string' }, N = { type: 'number' }, B = { type: 'boolean' };
@@ -16,7 +18,7 @@ const TARGET = { ...S, description: 'Snapshot ref (e12) or CSS selector.' };
 export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
-    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' } } },
+    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to every request, as "Name: value" (e.g. a program-required identifier).' } } },
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it.', params: {},
     run: async (broker, lease) => { await broker.release(lease.id); return 'released; all tabs of this lease are closed'; } },
 
@@ -45,7 +47,7 @@ export const TOOLS = [
   { name: 'forward', on: 'tab', description: 'Go forward in history.', params: {}, run: (t) => t.history(1) },
   { name: 'reload', on: 'tab', description: 'Reload the page.', params: {}, run: (t) => t.reload() },
   { name: 'snapshot', on: 'tab', description: 'Read the page as an accessibility tree; interactive elements carry refs like [ref=e12] for click/fill. Prefer over screenshots.',
-    params: { interactive: { ...B, description: 'Only interactive elements (much shorter).' }, selectors: { ...B, description: 'Verbose: also give a CSS selector for every interactive element.' }, maxChars: N }, run: (t, p) => t.snapshot(p) },
+    params: { interactive: { ...B, description: 'Only interactive elements (much shorter).' }, selectors: { ...B, description: 'Verbose: also give a CSS selector for every interactive element.' }, within: { ...S, description: 'A CSS selector: read only that region of the page (far fewer tokens).' }, changes: { ...B, description: 'Only lines new since this tab\'s previous snapshot, e.g. to see what an action did.' }, maxChars: N }, run: (t, p) => t.snapshot(p) },
   { name: 'inspect', on: 'tab', args: ['target'], required: ['target'], description: 'Full detail on one element: selector, role, attributes, event listeners, visibility, what is covering it, and every way it can be activated. Use when a click does not have the expected effect.',
     params: { target: TARGET }, run: (t, p) => t.inspect(p.target) },
   { name: 'console', on: 'tab', description: 'DevTools console for this tab: recent log/warn/error messages and uncaught exceptions (recorded since the tab was opened or taken over).',
@@ -66,8 +68,8 @@ export const TOOLS = [
   { name: 'scroll', on: 'tab', description: 'Scroll an element into view (target) or the page by pixels (dy / dx).', params: { target: TARGET, dy: N, dx: N }, run: (t, p) => t.scroll(p) },
   { name: 'wait', on: 'tab', description: 'Wait for text or a CSS selector to appear (or disappear with gone:true), or for a fixed time.',
     params: { text: S, selector: S, gone: B, ms: N, timeoutMs: N }, run: (t, p) => t.wait(p) },
-  { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its JSON-serialisable result.', params: { js: S },
-    run: async (t, p) => { const v = await t.evaluate(p.js); return v === undefined ? 'undefined' : typeof v === 'string' ? v : JSON.stringify(v, null, 2); } },
+  { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S },
+    run: async (t, p) => toText(await t.evaluate(p.js)) },
   { name: 'screenshot', on: 'tab', args: ['path'], description: 'Capture the tab as PNG. With "path" it is saved to that file; otherwise the image is returned.', params: { path: S, fullPage: B },
     run: async (t, p) => {
       const data = await t.screenshot(p);
@@ -81,6 +83,22 @@ export const TOOLS = [
     run: (t, p) => t.upload(p.target, [].concat(p.files)) },
   { name: 'dialog', on: 'tab', args: ['action'], required: ['action'], description: 'Answer a confirm/prompt dialog that is blocking the tab.', params: { action: { ...S, enum: ['accept', 'dismiss'] }, text: { ...S, description: 'Text for a prompt dialog.' } },
     run: (t, p) => t.answerDialog(p.action === 'accept', p.text) },
+
+  // device pack: make the page behave as another device or environment.
+  { name: 'emulate', on: 'tab', description: 'Emulate a device or custom viewport for this tab. Pass a device (iphone-15, pixel-8, ipad, desktop) or width+height; reset:true restores the real device.',
+    params: { device: S, width: N, height: N, mobile: B, userAgent: S, reset: B }, run: (t, p) => extras.emulate(t, p) },
+  { name: 'geolocation', on: 'tab', description: 'Override the tab\'s geolocation, or clear it.', params: { latitude: N, longitude: N, accuracy: N, clear: B }, run: (t, p) => extras.geolocation(t, p) },
+  { name: 'timezone', on: 'tab', args: ['timezone'], description: 'Override the tab\'s timezone (IANA id, e.g. "Asia/Tokyo").', params: { timezone: S }, run: (t, p) => extras.timezone(t, p) },
+  { name: 'offline', on: 'tab', description: 'Put the tab offline (or back online with offline:false).', params: { offline: B }, run: (t, p) => extras.offline(t, p) },
+  { name: 'pdf', on: 'tab', args: ['path'], description: 'Print the page to a PDF file (absolute path).', params: { path: S, landscape: B }, run: (t, p) => extras.pdf(t, p) },
+
+  // net pack: work with requests, responses and cookies directly (also the foundation for authorized testing).
+  { name: 'request', on: 'tab', args: ['url'], required: ['url'], description: 'Send an HTTP request from the page, carrying its logged-in session (the standard way to call the site\'s own API). Cross-origin targets follow the browser\'s CORS rules. Returns status, headers and body.',
+    params: { url: S, method: { ...S, description: 'GET (default), POST, PUT, DELETE…' }, headers: { type: 'object', description: 'Extra request headers.' }, body: { ...S, description: 'Request body.' } }, run: (t, p, cfg) => extras.request(t, p, cfg) },
+  { name: 'route', on: 'tab', args: ['url'], description: 'Block or stub matching requests in this tab (for testing error states or mocking an endpoint). remove:true clears all rules.',
+    params: { url: { ...S, description: 'URL substring to match.' }, block: { ...B, description: 'Fail matching requests.' }, status: { ...N, description: 'Respond with this status instead.' }, body: { ...S, description: 'Respond with this body.' }, contentType: S, remove: B }, run: (t, p) => extras.route(t, p) },
+  { name: 'cookies', on: 'tab', description: 'Read, set or delete cookies for this tab. Values are hidden unless the config allows showing them.',
+    params: { action: { ...S, enum: ['get', 'set', 'delete'], description: 'Default get.' }, name: S, value: S, url: S, domain: S, path: S }, run: (t, p, cfg) => extras.cookies(t, p, cfg) },
 ];
 
 // Packs decide what an MCP client is shown up front. Tool definitions cost context in every agent session, so only
@@ -91,6 +109,8 @@ export const PACKS = {
   page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
   share: ['tabs_all', 'tab_take', 'activity'],
+  device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf'],
+  net: ['request', 'route', 'cookies'],
 };
 
 for (const t of TOOLS) {
@@ -104,7 +124,9 @@ export const TOOL = new Map(TOOLS.map((t) => [t.name, t]));
 // What goes into the shared activity log. Only actions that change something, and never what was typed:
 // other agents need to know that a form was filled, not the password that went into it.
 const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval']);
-const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot']);
+const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot', 'request', 'cookies']);
+// Tools that reach the network under their own URL, so scope and rate limits apply to them.
+const NETWORKING = new Set(['navigate', 'tab_open', 'reload', 'request', 'tab_take']);
 function describe(name, p, tab) {
   const where = tab ? ` on ${tab.url.slice(0, 100)}` : '';
   if (name === 'navigate' || name === 'tab_open') return `${name} ${p.url || 'about:blank'}`;
@@ -116,15 +138,17 @@ function describe(name, p, tab) {
 /** Run one tool call for a client connection and write it to the audit log, whatever the outcome. Returns { text, image? }. */
 export async function dispatch(broker, connId, name, params = {}) {
   const seen = {}, started = Date.now();
-  let error;
-  try { return await execute(broker, connId, name, params, seen); }
+  let error, result;
+  try { return result = await execute(broker, connId, name, params, seen); }
   catch (e) { error = e.code || 'internal'; throw e; }
   finally {
     // A call refused before it reached its lease (bad arguments, blocked URL) is still attributed to who made it.
     let l = seen.lease;
     if (!l) try { l = broker.lease(params.lease, connId); } catch {}
+    // Output size is recorded so efficiency can be measured over time (tabharbor stats). ~4 chars per token.
+    const outChars = (result?.text?.length || 0) + (result?.image ? result.image.length : 0);
     broker.audit.write({ task: l?.task, lease: l?.id.slice(0, 4), browser: l?.browser, tool: name, args: Audit.args(params, seen.tab?.secretInput),
-      tab: seen.tabName, url: seen.url, ok: !error, error, ms: Date.now() - started });
+      tab: seen.tabName, url: seen.url, ok: !error, error, ms: Date.now() - started, outTokens: Math.ceil(outChars / 4), img: result?.image ? 1 : undefined });
   }
 }
 
@@ -149,6 +173,9 @@ async function execute(broker, connId, name, params, seen) {
   }
   const lease = seen.lease = broker.lease(params.lease, connId);
   broker.touch(lease);
+  // A task given an allowlist stays on it; a task given a rate limit is smoothed to it. Applies to anything that
+  // reaches the network with a URL of its own (navigate, open a tab, send a request, take over a tab).
+  if (NETWORKING.has(name)) { if (params.url) checkScope(lease, params.url, name === 'request' ? 'request' : 'open'); await rateWait(lease); }
   lease.busy++;
   try {
     let out, tab;
@@ -156,8 +183,8 @@ async function execute(broker, connId, name, params, seen) {
     else {
       tab = seen.tab = broker.tab(lease, params.tab);
       seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false;
-      // A tab that has ended up on a blocked site (a redirect, a click) can only be navigated away from.
-      if (name !== 'navigate' && name !== 'back') checkUrl(broker.cfg, tab.url, 'act on');
+      // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
+      if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
       out = await tab.run(() => tool.run(tab, params, broker.cfg));
     }
     const res = typeof out === 'string' ? { text: out } : out;

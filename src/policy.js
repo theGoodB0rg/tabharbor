@@ -8,9 +8,41 @@ const SECRET_HEADERS = /^(cookie|set-cookie|authorization|proxy-authorization|x-
 export function normalizeUrl(url) { return /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : 'https://' + url; }
 
 /** "bank.com" matches that host and its subdomains; "*.bank.com" only subdomains. */
-function hostBlocked(host, patterns) {
+function hostMatch(host, patterns) {
   host = host.toLowerCase();
   return patterns.find((p) => { p = p.toLowerCase(); return p.startsWith('*.') ? host.endsWith(p.slice(1)) : host === p || host.endsWith('.' + p); });
+}
+const hostBlocked = hostMatch;
+
+/** A lease may be confined to an allowlist of hosts (e.g. a bounty's scope). Throws when a URL is off that list. */
+export function checkScope(lease, url, action = 'open') {
+  if (!lease?.allowed?.length) return;
+  let host; try { host = new URL(normalizeUrl(url)).hostname; } catch { return; }
+  if (!hostMatch(host, lease.allowed)) throw new Err('out_of_scope', `${host} is not in this task's allowed scope (${lease.allowed.join(', ')}); agents may not ${action} it.`);
+}
+
+/** A token-bucket rate limit per lease. Waits for a slot (bounded), so bursts are smoothed instead of failing. */
+export async function rateWait(lease, max = 60000) {
+  const r = lease?.rate;
+  if (!r) return;
+  const now = Date.now();
+  // Burst capacity is small, so "N per minute" means evenly spaced, not N all at once then a wait.
+  r.tokens = Math.min(r.burst, r.tokens + (now - r.last) / 60000 * r.perMin);
+  r.last = now;
+  if (r.tokens >= 1) { r.tokens -= 1; return; }
+  const waitMs = Math.ceil((1 - r.tokens) / r.perMin * 60000);
+  if (waitMs > max) throw new Err('rate_limited', `This task's rate limit (${r.perMin}/min) needs a ${Math.round(waitMs / 1000)}s wait, over the ${max / 1000}s cap.`);
+  await new Promise((res) => setTimeout(res, waitMs));
+  r.tokens = 0; r.last = Date.now();
+}
+
+/** Parse a header given as {Name:value} or "Name: value" into a plain object, or null. */
+export function parseHeader(h) {
+  if (!h) return null;
+  if (typeof h === 'object') return h;
+  const i = String(h).indexOf(':');
+  if (i < 0) throw new Err('bad_args', 'header must be "Name: value" or an object.');
+  return { [String(h).slice(0, i).trim()]: String(h).slice(i + 1).trim() };
 }
 
 /** Throws if agents may not be on this URL. `action` only shapes the message. */

@@ -42,7 +42,8 @@ const IN_PAGE = `
 
 export class Tab {
   #cdp; #refs = new Map(); #refByNode = new Map(); #nextRef = 0; #queue = Promise.resolve(); #listeners = []; #dialogWaiters = new Set();
-  #refLines = null; #onFrame = null;
+  #refLines = null; #onFrame = null; #lastSnapshot = null;
+  #oopif = new Map();   // frameId (== child targetId) -> child session, for cross-origin iframes
   gone = null;      // null while alive, otherwise the reason string
   dialog = null;    // a JS dialog waiting for an answer
   url = 'about:blank'; title = '';
@@ -53,6 +54,10 @@ export class Tab {
     this.#on('Page.javascriptDialogOpening', (p) => this.#onDialog(p));
     this.#on('Page.javascriptDialogClosed', () => { this.dialog = null; });
     this.#on('Page.screencastFrame', (f) => this.#onFrame?.(f));
+    // Auto-attach to out-of-process iframes so cross-origin frames can be read and driven through their own session.
+    this.#on('Target.attachedToTarget', (p) => this.#attachChild(p));
+    this.#on('Target.detachedFromTarget', (p) => { for (const [f, s] of this.#oopif) if (s === p.sessionId) this.#oopif.delete(f); });
+    await this.#send('Target.setAutoAttach', { autoAttach: true, flatten: true, waitForDebuggerOnStart: false }).catch(() => {});
     await this.#send('Page.enable');
     // Without this a tab that is not the foreground tab of its window ignores clicks and cannot be captured.
     // It lets every task work in the background without ever taking the human's window focus.
@@ -64,6 +69,12 @@ export class Tab {
   // The seam other modules build on: raw protocol access scoped to this one tab.
   send(method, params, timeoutMs) { return this.#send(method, params, timeoutMs); }
   on(event, fn) { this.#on(event, fn); }
+
+  async #attachChild({ sessionId, targetInfo }) {
+    if (!targetInfo || (targetInfo.type !== 'iframe' && targetInfo.type !== 'page')) return;
+    this.#oopif.set(targetInfo.targetId, sessionId);
+    for (const m of ['Page.enable', 'Runtime.enable', 'DOM.enable']) await this.#cdp.send(m, {}, sessionId).catch(() => {});
+  }
 
   dispose(reason) {
     this.gone ||= reason;
@@ -114,36 +125,65 @@ export class Tab {
   }
 
   // ---- reading ----------------------------------------------------------------------------------------------
-  async snapshot({ interactive = false, selectors = false, maxChars = 30000 } = {}) {
+  async snapshot({ interactive = false, selectors = false, within = null, changes = false, maxChars = 30000 } = {}) {
     this.#noDialog();
     const lines = [];
     this.#refLines = selectors ? [] : null;
+    // within: a CSS selector to read only that region of the page instead of the whole document (far fewer tokens).
+    let rootBackendId = null;
+    if (within) {
+      const { objectId } = await this.#resolve(within);
+      rootBackendId = (await this.#send('DOM.describeNode', { objectId })).node.backendNodeId;
+    }
     const { frameTree } = await this.#send('Page.getFrameTree');
-    const walkFrames = async (ft, depth) => {
+    const walkFrames = async (ft, depth, scoped) => {
       let nodes;
       try { ({ nodes } = await this.#send('Accessibility.getFullAXTree', { frameId: ft.frame.id })); }
       catch { lines.push(`${'  '.repeat(depth)}- iframe ${ft.frame.url} (not readable from this tab)`); return; }
       if (depth) lines.push(`${'  '.repeat(depth - 1)}- iframe ${ft.frame.url}:`);
-      this.#renderAx(nodes, depth, interactive, lines);
-      for (const child of ft.childFrames || []) await walkFrames(child, depth + 1);
+      this.#renderAx(nodes, depth, interactive, lines, this.sessionId, scoped ? rootBackendId : null);
+      for (const child of ft.childFrames || []) await walkFrames(child, depth + 1, false);
     };
-    await walkFrames(frameTree, 0);
-    // Verbose mode: a CSS selector for every interactive element, as a second way to address it.
-    await Promise.all((this.#refLines || []).slice(0, 400).map(async ({ index, backendNodeId }) => {
+    await walkFrames(frameTree, 0, true);
+    // Cross-origin iframes are out-of-process: they are separate targets with their own session and do NOT appear in
+    // the parent's frame tree, so each attached one is rendered here. (Skipped when scoping to a region of the main doc.)
+    if (!within) for (const session of new Set(this.#oopif.values())) {
+      let nodes, furl = '';
       try {
-        const { object } = await this.#send('DOM.resolveNode', { backendNodeId });
-        lines[index] += ` sel=${JSON.stringify(await this.#inPage(object.objectId, 'return cssPath(this);'))}`;
+        furl = (await this.#send('Page.getFrameTree', {}, undefined, session)).frameTree.frame.url;
+        ({ nodes } = await this.#send('Accessibility.getFullAXTree', {}, undefined, session));
+      } catch { continue; }
+      lines.push(`- iframe ${furl} (cross-origin):`);
+      this.#renderAx(nodes, 1, interactive, lines, session, null);
+    }
+    // Verbose mode: a CSS selector for every interactive element, as a second way to address it.
+    await Promise.all((this.#refLines || []).slice(0, 400).map(async ({ index, backendNodeId, session }) => {
+      try {
+        const { object } = await this.#send('DOM.resolveNode', { backendNodeId }, undefined, session);
+        lines[index] += ` sel=${JSON.stringify(await this.#inPage(object.objectId, 'return cssPath(this);', [], session))}`;
       } catch {}
     }));
     await this.refreshInfo();
-    let body = lines.join('\n');
-    if (body.length > maxChars) body = body.slice(0, maxChars) + `\n… truncated at ${maxChars} chars (use interactive:true or a larger maxChars)`;
-    return `${this.title}\n${this.url}\n${body || '(empty page)'}`;
+    // changes: only lines that are new since this tab's previous snapshot, so an agent sees what an action did.
+    let shown = lines, note = '';
+    if (changes && this.#lastSnapshot) {
+      const before = new Set(this.#lastSnapshot);
+      const added = lines.filter((l) => !before.has(l));
+      const removed = this.#lastSnapshot.filter((l) => !new Set(lines).has(l)).length;
+      shown = added;
+      note = `changes since last snapshot: ${added.length} new line(s), ${removed} gone\n`;
+    }
+    this.#lastSnapshot = lines;
+    let body = shown.join('\n');
+    if (body.length > maxChars) body = body.slice(0, maxChars) + `\n… truncated at ${maxChars} chars (use interactive:true, within:<selector>, or a larger maxChars)`;
+    return `${this.title}\n${this.url}\n${within ? `(within ${within})\n` : ''}${note}${body || (changes ? '(no changes)' : '(empty page)')}`;
   }
 
-  #renderAx(nodes, baseDepth, interactiveOnly, out) {
+  #renderAx(nodes, baseDepth, interactiveOnly, out, session, rootBackendId = null) {
     const byId = new Map(nodes.map((n) => [n.nodeId, n]));
-    const root = nodes.find((n) => !n.parentId) || nodes[0];
+    // When scoped (within), start from the AX node for that element; if it isn't in this frame's tree, render nothing.
+    const root = rootBackendId != null ? nodes.find((n) => n.backendDOMNodeId === rootBackendId) : (nodes.find((n) => !n.parentId) || nodes[0]);
+    if (!root) return;
     const prop = (n, name) => n.properties?.find((p) => p.name === name)?.value?.value;
     const visit = (n, depth, parentName) => {
       if (!n) return;
@@ -161,8 +201,8 @@ export class Tab {
         let line = `${'  '.repeat(depth)}- ${role === 'StaticText' ? 'text' : role}`;
         if (name) line += ` ${JSON.stringify(name.length > 200 ? name.slice(0, 200) + '…' : name)}`;
         if (isInteractive && n.backendDOMNodeId) {
-          line += ` [ref=${this.#refFor(n.backendDOMNodeId)}]`;
-          this.#refLines?.push({ index: out.length, backendNodeId: n.backendDOMNodeId });
+          line += ` [ref=${this.#refFor(n.backendDOMNodeId, session)}]`;
+          this.#refLines?.push({ index: out.length, backendNodeId: n.backendDOMNodeId, session });
         }
         const value = n.value?.value;
         if (value !== undefined && value !== '' && String(value) !== name) line += ` value=${JSON.stringify(String(value).slice(0, 100))}`;
@@ -180,9 +220,10 @@ export class Tab {
   }
 
   // Refs are never reused for a different element: a ref either still means the same node or fails as stale.
-  #refFor(backendNodeId) {
-    let ref = this.#refByNode.get(backendNodeId);
-    if (!ref) { ref = `e${++this.#nextRef}`; this.#refByNode.set(backendNodeId, ref); this.#refs.set(ref, backendNodeId); }
+  #refFor(backendNodeId, session) {
+    const key = `${session}:${backendNodeId}`;
+    let ref = this.#refByNode.get(key);
+    if (!ref) { ref = `e${++this.#nextRef}`; this.#refByNode.set(key, ref); this.#refs.set(ref, { b: backendNodeId, s: session }); }
     return ref;
   }
   #resetRefs() { this.#refs.clear(); this.#refByNode.clear(); }
@@ -230,60 +271,66 @@ export class Tab {
 
   // ---- acting -----------------------------------------------------------------------------------------------
   /** Resolve a snapshot ref (e12) or a CSS selector to a remote object. Never falls back to "something similar". */
+  /** Resolve a snapshot ref (e12) or CSS selector to { objectId, session }. A ref carries the frame it came from. */
   async #resolve(target) {
     this.#noDialog();
     if (/^e\d+$/.test(target)) {
-      const backendNodeId = this.#refs.get(target);
-      if (!backendNodeId) throw new Err('stale_ref', `${target} is not a ref from this tab's current page. Take a new snapshot.`);
-      try { return (await this.#send('DOM.resolveNode', { backendNodeId })).object.objectId; }
+      const ref = this.#refs.get(target);
+      if (!ref) throw new Err('stale_ref', `${target} is not a ref from this tab's current page. Take a new snapshot.`);
+      try { return { objectId: (await this.#send('DOM.resolveNode', { backendNodeId: ref.b }, undefined, ref.s)).object.objectId, session: ref.s }; }
       catch { throw new Err('stale_ref', `${target} no longer exists on the page. Take a new snapshot.`); }
     }
     const r = await this.#send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(target)})` });
     if (r.exceptionDetails) throw new Err('bad_selector', `Invalid CSS selector: ${target}`);
     if (!r.result.objectId) throw new Err('not_found', `No element matches ${target}`);
-    return r.result.objectId;
+    return { objectId: r.result.objectId, session: this.sessionId };
   }
 
-  #inPage(objectId, body, args = []) {
+  #inPage(objectId, body, args = [], session) {
     return this.#orDialog(this.#send('Runtime.callFunctionOn', {
       objectId, returnByValue: true, userGesture: true, arguments: args.map((value) => ({ value })),
       functionDeclaration: `function (...args) { ${IN_PAGE}\n${body} }`,
-    })).then((r) => r?.result?.value);
+    }, undefined, session)).then((r) => r?.result?.value);
   }
 
-  async #point(target, checkCovered) {
-    const objectId = await this.#resolve(target);
+  async #point(objectId, checkCovered) {
     await this.#send('DOM.scrollIntoViewIfNeeded', { objectId }).catch(() => {});
     const { quads } = await this.#send('DOM.getContentQuads', { objectId }).catch(() => ({ quads: [] }));
     const q = quads.find((q) => Math.abs((q[2] - q[0]) * (q[5] - q[1])) > 1);
-    if (!q) throw new Err('not_visible', `${target} has no visible box. Use inspect to see why, or click with via:"js".`);
+    if (!q) throw new Err('not_visible', `element has no visible box. Use inspect to see why, or click with via:"js".`);
     if (checkCovered) {
       const cover = await this.#inPage(objectId, 'return coveredBy(this);');
       // A real click would land on something else. Say so instead of clicking the wrong thing and reporting success.
-      if (cover) throw new Err('obscured', `${target} is covered by ${cover}, so a mouse click would not reach it. Dismiss what covers it, or use via:"js" / via:"keyboard" to activate it another way.`);
+      if (cover) throw new Err('obscured', `the element is covered by ${cover}, so a mouse click would not reach it. Dismiss what covers it, or use via:"js" / via:"keyboard" to activate it another way.`);
     }
     return { x: (q[0] + q[2] + q[4] + q[6]) / 4, y: (q[1] + q[3] + q[5] + q[7]) / 4 };
   }
 
   /** via: "mouse" (real pointer events, default), "js" (element.click()), "keyboard" (focus + Enter). Never falls back silently. */
   async click(target, { double = false, via = 'mouse' } = {}) {
+    const { objectId, session } = await this.#resolve(target);
+    // Mouse coordinates don't cross an out-of-process iframe boundary reliably, so a ref inside one uses the JS path.
+    const oopif = session !== this.sessionId;
+    let effective = via;
+    if (via === 'mouse' && oopif) effective = 'js';
+    else if (!['mouse', 'js', 'keyboard'].includes(via)) throw new Err('bad_args', 'via must be "mouse", "js" or "keyboard".');
     const load = this.#once('Page.frameStartedLoading', 250);
-    if (via === 'mouse') {
-      const { x, y } = await this.#point(target, true);
+    if (effective === 'mouse') {
+      const { x, y } = await this.#point(objectId, true);
       await this.#mouse('mouseMoved', x, y);
       for (let n = 1; n <= (double ? 2 : 1); n++) {
         await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: n });
         await this.#orDialog(this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: n }));
       }
-    } else if (via === 'js') {
-      await this.#inPage(await this.#resolve(target), 'this.click();');
-    } else if (via === 'keyboard') {
-      const focused = await this.#inPage(await this.#resolve(target), 'this.focus(); return document.activeElement === this;');
+    } else if (effective === 'js') {
+      await this.#inPage(objectId, 'this.click();', [], session);
+    } else {
+      const focused = await this.#inPage(objectId, 'this.focus(); return document.activeElement === this;', [], session);
       if (focused === false) throw new Err('not_focusable', `${target} cannot take keyboard focus, so it cannot be activated by keyboard. Try via:"js".`);
       await this.#key('Enter');
-    } else throw new Err('bad_args', 'via must be "mouse", "js" or "keyboard".');
+    }
     await this.#afterAction(load);
-    return this.#after(`clicked ${target}${via === 'mouse' ? '' : ` via ${via}`}`);
+    return this.#after(`clicked ${target}${effective === 'mouse' ? '' : ` via ${effective}`}${oopif && via === 'mouse' ? ' (cross-origin iframe)' : ''}`);
   }
   /** If the action started a page load, wait for it, so the next command does not read a half-loaded page.
    *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too. */
@@ -293,11 +340,11 @@ export class Tab {
     if (!loading && !this.dialog) loading = await this.#send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, 2000).then((r) => r.result?.value !== 'complete', () => true);
     if (loading) { this.#resetRefs(); await loaded; }
   }
-  async hover(target) { const { x, y } = await this.#point(target); await this.#mouse('mouseMoved', x, y); return `hovering ${target}`; }
+  async hover(target) { const { objectId } = await this.#resolve(target); const { x, y } = await this.#point(objectId); await this.#mouse('mouseMoved', x, y); return `hovering ${target}`; }
 
   /** Everything known about one element: how to address it, what it responds to, and what could stop a click. */
   async inspect(target) {
-    const objectId = await this.#resolve(target);
+    const { objectId, session } = await this.#resolve(target);
     const d = await this.#inPage(objectId, `
       const r = this.getBoundingClientRect(), cs = getComputedStyle(this);
       const attrs = {}; for (const a of [...this.attributes].slice(0, 25)) attrs[a.name] = a.value.slice(0, 120);
@@ -309,13 +356,13 @@ export class Tab {
         focusable: this.tabIndex >= 0, editable: this.isContentEditable || /^(input|textarea|select)$/.test(this.localName),
         coveredBy: coveredBy(this), inFrame: window !== window.top, inShadowDom: this.getRootNode() !== document,
         form: this.form ? cssPath(this.form) : undefined,
-      };`);
+      };`, [], session);
     // Listeners on the element and on its ancestors (most frameworks delegate, so the handler is often higher up).
-    const listeners = async (id) => (await this.#send('DOMDebugger.getEventListeners', { objectId: id, depth: 0 }).catch(() => ({ listeners: [] }))).listeners;
+    const listeners = async (id) => (await this.#send('DOMDebugger.getEventListeners', { objectId: id, depth: 0 }, undefined, session).catch(() => ({ listeners: [] }))).listeners;
     const own = [...new Set((await listeners(objectId)).map((l) => l.type))];
-    const doc = (await this.#send('Runtime.evaluate', { expression: 'document' })).result.objectId;
+    const doc = (await this.#send('Runtime.evaluate', { expression: 'document' }, undefined, session)).result.objectId;
     const delegated = [...new Set((await listeners(doc)).map((l) => l.type))].filter((t) => /click|pointer|mouse|key|input|change|submit|touch/.test(t));
-    const ax = (await this.#send('Accessibility.getPartialAXTree', { objectId, fetchRelatives: false }).catch(() => ({ nodes: [] }))).nodes[0];
+    const ax = (await this.#send('Accessibility.getPartialAXTree', { objectId, fetchRelatives: false }, undefined, session).catch(() => ({ nodes: [] }))).nodes[0];
     const problems = [];
     if (!d.visible) problems.push('not visible');
     if (d.disabled) problems.push('disabled');
@@ -369,7 +416,7 @@ export class Tab {
   }
 
   async fill(target, value) {
-    const objectId = await this.#resolve(target);
+    const { objectId, session } = await this.#resolve(target);
     const kind = (await this.#send('Runtime.callFunctionOn', {
       objectId, returnByValue: true, arguments: [{ value }],
       functionDeclaration: `function (v) {
@@ -388,12 +435,15 @@ export class Tab {
         else return 'not_editable';
         return 'text';
       }`,
-    })).result.value;
+    }, undefined, session)).result.value;
     if (kind === 'no_option') throw new Err('not_found', `No option "${value}" in ${target}`);
     if (kind === 'not_editable') throw new Err('not_editable', `${target} is not a text field, select, or editable element.`);
     if (kind === 'secret') this.secretInput = true;
     if (kind === 'text' || kind === 'secret') {
-      if (value === '') await this.#key('Delete'); else await this.#send('Input.insertText', { text: value });
+      // Input events dispatch into the main frame, so a field inside a cross-origin iframe is set via JS instead.
+      if (session !== this.sessionId) await this.#inPage(objectId, 'this.value = args[0]; this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true }));', [value], session);
+      else if (value === '') await this.#key('Delete');
+      else await this.#send('Input.insertText', { text: value });
     }
     return `filled ${target}`;
   }
@@ -429,14 +479,14 @@ export class Tab {
   }
 
   async scroll({ target, dx = 0, dy = 0 } = {}) {
-    if (target) { const objectId = await this.#resolve(target); await this.#send('DOM.scrollIntoViewIfNeeded', { objectId }); return `scrolled ${target} into view`; }
+    if (target) { const { objectId, session } = await this.#resolve(target); await this.#send('DOM.scrollIntoViewIfNeeded', { objectId }, undefined, session); return `scrolled ${target} into view`; }
     await this.evaluate(`window.scrollBy(${Number(dx) || 0}, ${Number(dy) || 0})`);
     return `scrolled by ${dx},${dy}`;
   }
 
   async upload(target, files) {
-    const objectId = await this.#resolve(target);
-    await this.#send('DOM.setFileInputFiles', { objectId, files });
+    const { objectId, session } = await this.#resolve(target);
+    await this.#send('DOM.setFileInputFiles', { objectId, files }, undefined, session);
     return `attached ${files.length} file(s) to ${target}`;
   }
 
@@ -493,7 +543,8 @@ export class Tab {
     if (this.dialog) throw new Err('dialog_open', `A ${this.dialog.type} dialog is open: ${JSON.stringify(this.dialog.message)}. Answer it with dialog first.`);
   }
   #alive() { if (this.gone) throw new Err('tab_gone', `This tab is gone (${this.gone}). Open a new tab; nothing else was touched.`); }
-  #send(method, params, timeoutMs) { this.#alive(); return this.#cdp.send(method, params, this.sessionId, timeoutMs); }
+  // session defaults to this tab's main frame; a cross-origin iframe (OOPIF) has its own, threaded through refs.
+  #send(method, params, timeoutMs, session) { this.#alive(); return this.#cdp.send(method, params, session || this.sessionId, timeoutMs); }
   #mouse(type, x, y, extra = {}) { return this.#send('Input.dispatchMouseEvent', { type, x, y, ...extra }); }
   #on(event, fn) {
     const wrapped = (params, sessionId) => { if (sessionId === this.sessionId) fn(params); };

@@ -10,7 +10,7 @@ import { dispatch } from '../src/tools.js';
 import { findChrome } from '../src/config.js';
 
 const cfg = (extra = {}) => ({
-  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED },
+  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'] },
   browsers: { main: { userDataDir: profileDir('main'), args: CHROME_ARGS }, second: { userDataDir: profileDir('second'), args: CHROME_ARGS } }, ...extra,
 });
 const wsOf = (name) => { const [port, p] = fs.readFileSync(path.join(profileDir(name), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
@@ -321,6 +321,102 @@ test('report_problem stores the description together with the task\'s recent aud
   assert.match(text, /task: reporter/); assert.match(text, /\*\*What happened:\*\* click said not_found/); assert.match(text, /\*\*Expected:\*\* the click to work/);
   assert.match(text, /click target="#nope".*→ not_found/, 'the failing action is in the attached trail');
   await call(1, 'release', { lease: l });
+});
+
+test('snapshot scoping and diffing cut tokens: within a region, and changes-only', async () => {
+  const l = await acquire(1, 'snap');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  const full = await call(1, 'snapshot', { lease: l });
+  const scoped = await call(1, 'snapshot', { lease: l, within: '#color' });
+  assert.ok(scoped.length < full.length, 'within is smaller than the full page');
+  assert.match(scoped, /\(within #color\)/); assert.match(scoped, /Red|Green/); assert.doesNotMatch(scoped, /Next page/);
+  await call(1, 'snapshot', { lease: l });                                            // establish a baseline
+  await call(1, 'eval', { lease: l, js: 'document.querySelector("h1,div,body").insertAdjacentHTML("afterbegin", "<button>Fresh Button</button>")' });
+  const diff = await call(1, 'snapshot', { lease: l, changes: true });
+  assert.match(diff, /changes since last snapshot/); assert.match(diff, /Fresh Button/); assert.doesNotMatch(diff, /Agree/);
+  await call(1, 'release', { lease: l });
+});
+
+test('cross-origin iframe content is read in snapshots and driven through its own session', async () => {
+  const l = await acquire(1, 'oopif', { browser: 'isolated' });
+  const parent = `${site.url}/parent?src=${encodeURIComponent(site.altUrl + '/inner')}`;   // localhost child inside a 127.0.0.1 parent
+  await call(1, 'tab_open', { lease: l, url: parent });
+  await call(1, 'wait', { lease: l, ms: 600 });
+  const snap = await call(1, 'snapshot', { lease: l, interactive: true });
+  assert.match(snap, /cross-origin/, 'the iframe is marked cross-origin');
+  const payRef = snap.match(/button "Pay now" \[ref=(e\d+)\]/);
+  const cardRef = snap.match(/(?:textbox|searchbox) "Card number" \[ref=(e\d+)\]/);
+  assert.ok(payRef && cardRef, `iframe controls should be in the snapshot:\n${snap}`);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.querySelector("iframe").contentDocument === null ? "opaque" : "same"' }), 'opaque', 'the iframe really is cross-origin (opaque to the parent)');
+  assert.match(await call(1, 'fill', { lease: l, target: cardRef[1], value: '4111 1111' }), /filled/);
+  assert.match(await call(1, 'click', { lease: l, target: payRef[1] }), /cross-origin iframe/, 'a mouse click on an iframe element auto-routes across the boundary');
+  const info = await call(1, 'inspect', { lease: l, target: payRef[1] });
+  assert.match(info, /<button>/); assert.match(info, /inside an iframe/);
+  await call(1, 'release', { lease: l });
+});
+
+test('eval returns uniform record arrays as compact rows, not repeated-key JSON', async () => {
+  const l = await acquire(1, 'compact');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  const rows = await call(1, 'eval', { lease: l, js: '[{id:1,name:"Ada"},{id:2,name:"Bob"},{id:3,name:"Cy"}]' });
+  assert.match(rows, /3 rows · columns \(tab-separated\): id, name/); assert.match(rows, /1\tAda/);
+  assert.ok(!rows.includes('"id"'), 'keys are not repeated per row');
+  assert.equal(await call(1, 'eval', { lease: l, js: '21+21' }), '42');                // scalars unchanged
+  await call(1, 'release', { lease: l });
+});
+
+test('device pack: emulate a phone viewport and user agent; reset restores it', async () => {
+  const l = await acquire(1, 'device', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  assert.match(await call(1, 'emulate', { lease: l, device: 'iphone-15' }), /emulating iphone-15/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'screen.width' }), '393');          // device metrics applied
+  assert.match(await call(1, 'eval', { lease: l, js: 'navigator.userAgent' }), /iPhone/);
+  await call(1, 'emulate', { lease: l, reset: true });
+  assert.notEqual(await call(1, 'eval', { lease: l, js: 'screen.width' }), '393');
+  assert.match(await call(1, 'timezone', { lease: l, timezone: 'Asia/Tokyo' }), /Asia\/Tokyo/);
+  await assert.rejects(call(1, 'timezone', { lease: l, timezone: 'Not/AZone' }), rejectsWith('bad_args'));
+  await call(1, 'release', { lease: l });
+});
+
+test('net pack: cookies, in-page request carrying the session, and request routing', async () => {
+  const l = await acquire(1, 'net', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/cookie` });
+  await call(1, 'cookies', { lease: l, action: 'set', name: 'sid', value: 'abc123' });
+  const got = await call(1, 'cookies', { lease: l, action: 'get', name: 'sid' });
+  assert.match(got, /sid/); assert.match(got, /\(6 chars\)/); assert.doesNotMatch(got, /abc123/, 'values hidden by default');
+  const req = await call(1, 'request', { lease: l, url: `${site.url}/api`, method: 'POST', body: 'x' });
+  assert.match(req, /status: 200/); assert.match(req, /body-marker/);                  // the request carried the session and read the body
+  await call(1, 'route', { lease: l, url: '/api', status: 503, body: 'down' });
+  const blocked = await call(1, 'request', { lease: l, url: `${site.url}/api` });
+  assert.match(blocked, /status: 503/); assert.match(blocked, /down/);
+  await call(1, 'route', { lease: l, remove: true });
+  await call(1, 'release', { lease: l });
+});
+
+test('scope pack: an allowlist confines the task; a per-task header is sent; values and limits hold', async () => {
+  const host = new URL(site.url).hostname;
+  const l = await acquire(1, 'scoped', { browser: 'isolated', allowedSites: ['example.com'], header: 'X-Audit: bounty-77' });
+  await assert.rejects(call(1, 'tab_open', { lease: l, url: `${site.url}/form` }), rejectsWith('out_of_scope'));
+  await call(1, 'release', { lease: l });
+  const h = await acquire(2, 'hdr', { browser: 'isolated', allowedSites: [host], header: 'X-Audit: bounty-77' });
+  await call(2, 'tab_open', { lease: h, url: `${site.url}/echo` });
+  assert.match(await call(2, 'eval', { lease: h, js: 'document.body.innerText' }), /bounty-77/, 'the per-task header reached the server');
+  await call(2, 'release', { lease: h });
+  // Rate limiter smooths bursts: three navigations at 120/min take at least ~1s.
+  const r = await acquire(3, 'rate', { browser: 'isolated', rateLimitPerMin: 120 });
+  await call(3, 'tab_open', { lease: r, url: `${site.url}/form` });
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) await call(3, 'navigate', { lease: r, url: `${site.url}/page?id=${i}` });
+  assert.ok(Date.now() - t0 >= 800, 'rate limit added spacing');
+  await call(3, 'release', { lease: r });
+});
+
+test('stats aggregate per-tool output tokens, latency and error rate from the audit log', async () => {
+  const { Audit } = await import('../src/audit.js');
+  const out = Audit.stats(path.join(process.env.TABHARBOR_HOME, 'audit.log'));
+  assert.match(out, /calls,.*tasks,.*output tokens total/);
+  assert.match(out, /tool\s+calls\s+err%\s+med ms\s+med tok/);
+  assert.match(out, /\bsnapshot\b/); assert.match(out, /\beval\b/);
 });
 
 test('abandoned leases are reclaimed: idle timeout, dead owner process, vanished client', async () => {

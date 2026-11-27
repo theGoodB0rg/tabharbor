@@ -190,7 +190,7 @@ export class IsolatedBrowser extends Browser {
   isolated = true;
   constructor(globalCfg) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabharbor-iso-'));
-    super('isolated', { userDataDir: dir }, globalCfg);
+    super('isolated', { userDataDir: dir, args: globalCfg.isolated?.args || [] }, globalCfg);
   }
   async destroy() {
     const dir = this.cfg.userDataDir;

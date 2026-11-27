@@ -63,7 +63,7 @@ tabharbor release
 If you have more than one Chrome profile open (say a personal one and a work one), they all live in the same Chrome and one connection reaches all of them, so there is still one Allow prompt. A task says which profile it wants by the name Chrome shows for it:
 
 ```
-tabharbor acquire review-invoices --profile Vera
+tabharbor acquire review-invoices --profile Work
 ```
 
 Each lease is pinned to one profile for its whole life. Without `--profile` it uses the browser's configured `profileDirectory`, or the main `Default` profile. `tabs_all` shows which profile every tab is in, and `status` / `activity` show which profile each task is working in.
@@ -78,11 +78,15 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
 | Navigate | `navigate`, `back`, `forward`, `reload`, `wait` |
-| Read | `snapshot` (accessibility tree with element refs; `selectors: true` adds CSS selectors), `text`, `screenshot`, `eval` |
+| Read | `snapshot` (accessibility tree with element refs; `interactive`, `selectors`, `within: <selector>` to read one region, `changes: true` for only what changed since last), `text`, `screenshot`, `eval` (uniform record arrays come back as compact rows, not repeated-key JSON) |
 | Act | `click` (`via: mouse \| js \| keyboard`), `fill`, `type`, `press`, `hover`, `scroll`, `upload`, `dialog` |
 | DevTools | `console` (log, errors, exceptions), `network` (request list; with an id: headers, sent body, response body), `inject` (script that runs now and on every later page load) |
+| Net | `request` (send an HTTP request carrying the page's session), `route` (block or stub matching requests), `cookies` (read / set / delete) |
+| Device | `emulate` (device or custom viewport + UA), `geolocation`, `timezone`, `offline`, `pdf` |
 | Feedback | `report_problem` (an agent records that the tool itself misbehaved, with its last audited actions attached, in `~/.tabharbor/problems.md`) |
 | Diagnose | `inspect` (selector, role, attributes, event listeners, what covers the element, every way to activate it), `audit` (structural accessibility check) |
+
+Cross-origin iframes (payment forms, embedded logins) are read in snapshots and driven through their own session; a ref inside one activates by script, since mouse coordinates don't cross the process boundary.
 
 When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
 
@@ -96,13 +100,21 @@ Tool definitions take up context in every agent session, so the MCP server lists
 | `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
 | `share` | `tabs_all`, `tab_take`, `activity` |
+| `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf` |
+| `net` | `request`, `route`, `cookies` |
 
-To list more up front for an agent that uses them constantly: `tabharbor mcp --tools core,devtools`, or `--tools all` (about 3,600 tokens), or set `TABHARBOR_TOOLS`. The CLI always has every tool and costs no context at all. New capabilities are added as new packs, so they cost nothing until asked for.
+To list more up front for an agent that uses them constantly: `tabharbor mcp --tools core,net`, or `--tools all`, or set `TABHARBOR_TOOLS`. The CLI always has every tool and costs no context at all. New capabilities are added as new packs, so they cost nothing until asked for.
+
+### Measuring efficiency over time
+
+Every call is recorded with its output size (tokens), latency and outcome, so the trade-offs are measurable rather than guessed. `tabharbor stats` aggregates the audit log into a per-tool table — calls, error rate, median latency, median and total output tokens — ordered by how many tokens each tool has cost. That is the evidence for deciding whether a capability earns its place, or whether a format change (compact record rows, `within`, `changes`) actually paid off.
+
 ### Human commands
 
 ```
 tabharbor status                 who holds what
 tabharbor log [-n 50] [--task x] audit log: every action, by every agent, with its outcome
+tabharbor stats                  per-tool output tokens, latency and error rate
 tabharbor evict <id-prefix|task> reclaim a lease by hand
 tabharbor stop [--force]         stop the daemon (refused while tasks are active unless forced)
 tabharbor problems               problems agents reported about the tool itself (`report_problem`)
@@ -187,23 +199,33 @@ Research covered Vercel's agent-browser (source at v0.38.1 and main, issue track
 6. **Isolated mode reuses the same engine.** It launches a throwaway Chrome with an empty temp profile and gives each lease its own incognito-style context, which is the same isolation model Playwright uses, without a second automation stack or a browser download. The page driver sits behind one class (`src/tab.js`), so a Playwright backend could be added later if needed.
 7. **MCP over stdio as the universal interface.** Every agent supports it, and the process lifetime of the stdio server doubles as the crash signal.
 
+## Scope and rate limits (per task)
+
+`acquire` can confine a task, which matters before pointing agents at a live target such as a bug-bounty program:
+
+- `allowedSites: ["example.com"]` — the task may only open, request or act on these hosts (and subdomains). Anything else fails with `out_of_scope`.
+- `rateLimitPerMin: 60` — navigations and requests are smoothed to this rate rather than bursting.
+- `header: "X-Audit: me@example.com"` — added to every request the task makes (many programs require an identifying header).
+
+These are enforced in the daemon, so an agent cannot talk its way past them. They are controls for keeping an agent inside the rules of an authorized engagement, not a licence to test systems you are not permitted to.
+
 ## Limits to know about
 
-- Cross-origin iframes are listed in snapshots but not readable or clickable yet.
-- Downloads, request blocking or mocking, cookie editing, PDF export and device emulation are not implemented. Network and console are read-only views.
+- Nested cross-origin iframes (an OOPIF inside an OOPIF) are read one level deep.
+- Downloads to a per-lease folder are not implemented yet. `route` mocks and blocks but does not rewrite a real response body mid-flight.
 - `audit` is a structural check, not a WCAG certification (no colour contrast).
+- `request` runs in the page, so cross-origin targets follow the browser's CORS rules.
 - A tab for a profile you did not use most recently opens in the foreground of that profile's window (a Chrome limitation without an extension).
 - Developed and tested on Windows 10 with Chrome 158. macOS and Linux paths are written but untested.
 
 ## Roadmap
 
-1. Cross-origin iframe support (attach child targets under the owning tab).
-2. Downloads into a per-lease folder.
-3. Request blocking/mocking and cookie read/write, completing the DevTools set.
-4. Optional per-lease site allowlist and confirmation for sensitive actions.
-5. Optional own-window mode per lease as a visible ownership marker.
-6. Streamable HTTP MCP endpoint alongside stdio.
-7. macOS and Linux test runs; publish to npm.
+1. Downloads into a per-lease folder.
+2. Response rewriting (modify a real response mid-flight), completing the net set.
+3. Optional confirmation gate for sensitive actions (purchases, deletes).
+4. Optional own-window mode per lease as a visible ownership marker.
+5. Streamable HTTP MCP endpoint alongside stdio.
+6. macOS and Linux test runs; publish to npm.
 
 ## Layout
 
@@ -211,12 +233,14 @@ Research covered Vercel's agent-browser (source at v0.38.1 and main, issue track
 bin/tabharbor.js   CLI entry
 src/cdp.js         browser websocket + sessions (the only wire-protocol code)
 src/browser.js     find / launch / connect a Chrome; isolated browser
-src/tab.js         drive one tab (the automation backend)
+src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
 src/devtools.js    console, network log and script injection for a tab
-src/broker.js      leases, ownership, take-over, activity log, reaping, crash journal
-src/policy.js      the configurable limits: blocked sites, URL schemes, hidden headers, argument checks
-src/audit.js       append-only audit log of every call
-src/tools.js       the tool table shared by MCP and CLI
+src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
+src/format.js      compact rendering of record lists (fewer tokens)
+src/broker.js      leases, ownership, take-over, scope, activity log, reaping, crash journal
+src/policy.js      the configurable limits: blocked/allowed sites, rate limit, headers, argument checks
+src/audit.js       append-only audit log of every call, with per-tool stats
+src/tools.js       the tool table (with packs) shared by MCP and CLI
 src/daemon.js      singleton process and pipe server
 src/client.js      daemon connection with auto-start
 src/mcp.js         stdio MCP server

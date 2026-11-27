@@ -18,6 +18,7 @@ const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, n
   tabharbor status                   who holds which lease and tabs
   tabharbor log [-n 50] [--task x]   the audit log: every action every agent took, and its outcome
   tabharbor problems                 problems agents reported about this tool, for refinement
+  tabharbor stats                    per-tool output tokens, latency and error rate (efficiency over time)
   tabharbor doctor                   check Chrome, browsers and the daemon
   tabharbor evict <id-prefix|task>   reclaim a lease by hand and close its tabs
   tabharbor stop [--force]           stop the daemon (refused while tasks are active unless --force)
@@ -67,6 +68,7 @@ async function main() {
   if (cmd === 'mcp') return (await import('../src/mcp.js')).runMcp(pkg.version, rest.includes('--tools') ? rest[rest.indexOf('--tools') + 1] : undefined);
   if (cmd === 'doctor') return doctor();
   if (cmd === 'problems') return console.log(fs.existsSync(PROBLEMS_FILE) ? fs.readFileSync(PROBLEMS_FILE, 'utf8') : 'no problems reported');
+  if (cmd === 'stats') return console.log(Audit.stats(AUDIT_FILE));
   if (cmd === 'log') {
     const opt = (flag) => (rest.includes(flag) ? rest[rest.indexOf(flag) + 1] : undefined);
     return console.log(Audit.read(AUDIT_FILE, { n: Number(opt('-n')) || 50, task: opt('--task') }));
