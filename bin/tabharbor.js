@@ -12,7 +12,9 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, no collisions
 
-  tabharbor mcp                      run as an MCP server over stdio (configure this in your agents)
+  tabharbor mcp [--tools <packs>]    run as an MCP server over stdio (configure this in your agents).
+                                     Lists the core tools; the rest go through its "extra" tool.
+                                     --tools core,devtools | all lists more up front (packs: core, page, devtools, share)
   tabharbor status                   who holds which lease and tabs
   tabharbor log [-n 50] [--task x]   the audit log: every action every agent took, and its outcome
   tabharbor problems                 problems agents reported about this tool, for refinement
@@ -62,7 +64,7 @@ async function main() {
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') return console.log(HELP);
   if (cmd === '--version' || cmd === 'version') return console.log(pkg.version);
   if (cmd === 'daemon') return (await import('../src/daemon.js')).runDaemon();
-  if (cmd === 'mcp') return (await import('../src/mcp.js')).runMcp(pkg.version);
+  if (cmd === 'mcp') return (await import('../src/mcp.js')).runMcp(pkg.version, rest.includes('--tools') ? rest[rest.indexOf('--tools') + 1] : undefined);
   if (cmd === 'doctor') return doctor();
   if (cmd === 'problems') return console.log(fs.existsSync(PROBLEMS_FILE) ? fs.readFileSync(PROBLEMS_FILE, 'utf8') : 'no problems reported');
   if (cmd === 'log') {

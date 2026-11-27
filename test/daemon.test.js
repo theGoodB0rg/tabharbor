@@ -18,8 +18,8 @@ const wsOf = () => { const [port, p] = fs.readFileSync(path.join(profileDir('d')
 const taskPages = async (o) => (await o.pages()).filter((p) => p.url.includes('/page?id='));
 
 /** Minimal MCP client over stdio. */
-function mcpClient() {
-  const proc = spawn(process.execPath, [BIN, 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'] });
+function mcpClient(...args) {
+  const proc = spawn(process.execPath, [BIN, 'mcp', ...args], { stdio: ['pipe', 'pipe', 'inherit'] });
   let buf = '', id = 0; const pending = new Map();
   proc.stdout.on('data', (d) => { buf += d; for (let i; (i = buf.indexOf('\n')) >= 0;) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); pending.get(m.id)?.(m); pending.delete(m.id); } });
   const request = (method, params) => new Promise((resolve) => { pending.set(++id, resolve); proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
@@ -61,13 +61,23 @@ test('MCP: tools work, and killing the agent process reclaims its lease and clos
   const init = await a.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   assert.equal(init.result.serverInfo.name, 'tabharbor');
   const names = (await a.request('tools/list')).result.tools.map((t) => t.name);
-  for (const n of ['acquire', 'release', 'tab_open', 'snapshot', 'click', 'inspect', 'audit']) assert.ok(names.includes(n), `missing tool ${n}`);
+  for (const n of ['acquire', 'release', 'tab_open', 'snapshot', 'click', 'eval', 'report_problem', 'extra']) assert.ok(names.includes(n), `missing tool ${n}`);
+  for (const n of ['network', 'tab_take', 'audit', 'hover']) assert.ok(!names.includes(n), `${n} should not cost context by default`);
+  const listing = (await a.tool('extra')).text;
+  for (const n of ['network(', 'tab_take(match:string, steal?:boolean)', 'inspect(target:string)', 'devtools:', 'share:']) assert.ok(listing.includes(n), `extra listing lacks ${n}`);
+  const full = mcpClient('--tools', 'all');
+  t.after(() => full.proc.kill());
+  const allNames = (await full.request('tools/list')).result.tools.map((x) => x.name);
+  assert.ok(allNames.includes('network') && !allNames.includes('extra'), '--tools all lists everything and needs no gateway');
   await a.tool('acquire', { task: 'mcp-a' }); await b.tool('acquire', { task: 'mcp-b' });
   // Neither client passes a lease id: each is implicitly confined to its own.
   await a.tool('tab_open', { url: `${site.url}/page?id=mcpA` }); await b.tool('tab_open', { url: `${site.url}/page?id=mcpB` });
   assert.equal((await a.tool('eval', { js: 'document.title' })).title, 'page mcpA');
   assert.equal((await b.tool('eval', { js: 'document.title' })).title, 'page mcpB');
-  assert.doesNotMatch((await a.tool('tab_list')).text, /mcpB/);
+  const viaExtra = await a.tool('extra', { tool: 'tab_list' });                       // an unlisted tool, run through the gateway
+  assert.match(viaExtra.text, /mcpA/); assert.doesNotMatch(viaExtra.text, /mcpB/);
+  assert.match((await a.tool('extra', { tool: 'network', args: { filter: 'mcpA' } })).text, /200\s+GET\s+document/);
+  assert.match((await a.tool('extra', { tool: 'no_such_tool' })).text, /^unknown_tool/);
   const err = await a.tool('click', { target: '#missing' });
   assert.ok(err.isError); assert.match(err.text, /^not_found/);
   assert.equal((await taskPages(o)).length, 2);

@@ -8,15 +8,15 @@ import { Audit } from './audit.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 
 const S = { type: 'string' }, N = { type: 'number' }, B = { type: 'boolean' };
-const LEASE = { lease: { ...S, description: 'Lease id from acquire. Optional when this client holds exactly one lease.' } };
-const TAB = { tab: { ...S, description: 'Tab name (t1, t2…) within your lease. Defaults to your current tab.' } };
-const TARGET = { ...S, description: 'Element ref from snapshot (e.g. e12) or a CSS selector.' };
+const LEASE = { lease: { ...S, description: 'Lease id. Optional if you hold exactly one.' } };
+const TAB = { tab: { ...S, description: 'Your tab (t1, t2…). Default: current.' } };
+const TARGET = { ...S, description: 'Snapshot ref (e12) or CSS selector.' };
 
 // `args` = positional order for the CLI. `on: 'tab'` handlers receive (tab, params); `on: 'lease'` receive (broker, lease, params).
 export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
-    description: 'Start a browser task. Returns a lease that owns its own private tabs. Use browser "isolated" for a clean, logged-out browser; omit it to use the user\'s logged-in Chrome. Always release when done.',
-    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Configured browser name, or "isolated". Default: the user\'s shared logged-in browser.' }, profile: { ...S, description: 'Chrome profile to work in, by its name (e.g. "Vera") when the user has several profiles. Default: the main one.' }, ttlMinutes: { ...N, description: 'Reclaim the lease after this many idle minutes (default 15).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' } } },
+    description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
+    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' } } },
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it.', params: {},
     run: async (broker, lease) => { await broker.release(lease.id); return 'released; all tabs of this lease are closed'; } },
 
@@ -35,7 +35,7 @@ export const TOOLS = [
     params: { match: { ...S, description: 'Tab id from tabs_all, or a unique part of its URL or title.' }, steal: { ...B, description: 'Also take a tab another task is currently using (interrupts that task).' } },
     run: (broker, lease, p) => broker.adoptTab(lease, p.match, p.steal) },
   { name: 'report_problem', on: 'broker', args: ['what'], required: ['what'],
-    description: 'Record that this browser tool itself misbehaved (wrong tab, hang, wrong result, confusing error, missing capability) so it can be fixed. Not for ordinary website errors. Then carry on or fall back as instructed.',
+    description: 'Record that this browser tool itself misbehaved (hang, wrong tab, wrong result, confusing error, missing capability). Not for website errors.',
     params: { what: { ...S, description: 'What you did and what went wrong, with the exact error text if any.' }, expected: { ...S, description: 'What you expected instead.' }, ...LEASE } },
   { name: 'activity', on: 'broker', description: 'See which other tasks are using the browser right now, what tabs they have, and what they recently did. Check this before changing shared state on a site (settings, drafts, carts) that another task may also be using.',
     params: { limit: { ...N, description: 'How many recent actions to show (default 25).' }, ...LEASE } },
@@ -44,7 +44,7 @@ export const TOOLS = [
   { name: 'back', on: 'tab', description: 'Go back in history.', params: {}, run: (t) => t.history(-1) },
   { name: 'forward', on: 'tab', description: 'Go forward in history.', params: {}, run: (t) => t.history(1) },
   { name: 'reload', on: 'tab', description: 'Reload the page.', params: {}, run: (t) => t.reload() },
-  { name: 'snapshot', on: 'tab', description: 'Read the page as an accessibility tree. Interactive elements carry refs like [ref=e12] to use with click/fill. Prefer this over screenshots.',
+  { name: 'snapshot', on: 'tab', description: 'Read the page as an accessibility tree; interactive elements carry refs like [ref=e12] for click/fill. Prefer over screenshots.',
     params: { interactive: { ...B, description: 'Only interactive elements (much shorter).' }, selectors: { ...B, description: 'Verbose: also give a CSS selector for every interactive element.' }, maxChars: N }, run: (t, p) => t.snapshot(p) },
   { name: 'inspect', on: 'tab', args: ['target'], required: ['target'], description: 'Full detail on one element: selector, role, attributes, event listeners, visibility, what is covering it, and every way it can be activated. Use when a click does not have the expected effect.',
     params: { target: TARGET }, run: (t, p) => t.inspect(p.target) },
@@ -57,8 +57,8 @@ export const TOOLS = [
   { name: 'audit', on: 'tab', description: 'Structural accessibility check of the page: unnamed controls, missing alt text, heading order, duplicate ids, elements that are clickable but not keyboard reachable. Does not check colour contrast.',
     params: {}, run: (t) => t.audit() },
   { name: 'text', on: 'tab', description: 'Visible text of the page.', params: { maxChars: N }, run: (t, p) => t.text(p.maxChars) },
-  { name: 'click', on: 'tab', args: ['target'], required: ['target'], description: 'Click an element with real mouse events. Fails with "obscured" if something covers it rather than clicking the wrong thing. If the page does not react, retry with via "js" or "keyboard".',
-    params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'mouse (default) = real pointer events; js = element.click(); keyboard = focus + Enter.' } }, run: (t, p) => t.click(p.target, p) },
+  { name: 'click', on: 'tab', args: ['target'], required: ['target'], description: 'Click an element. Fails with "obscured" if something covers it. If the page does not react, retry with via "js" or "keyboard".',
+    params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'Default mouse.' } }, run: (t, p) => t.click(p.target, p) },
   { name: 'fill', on: 'tab', args: ['target', 'value'], required: ['target', 'value'], description: 'Replace the content of a text field, or choose an option of a <select> by value or label.', params: { target: TARGET, value: S }, run: (t, p) => t.fill(p.target, String(p.value)) },
   { name: 'type', on: 'tab', args: ['text'], required: ['text'], description: 'Type text into whatever is focused.', params: { text: S }, run: (t, p) => t.type(String(p.text)) },
   { name: 'press', on: 'tab', args: ['key'], required: ['key'], description: 'Press a key or combo, e.g. Enter, Tab, Escape, ArrowDown, Control+A.', params: { key: S }, run: (t, p) => t.press(p.key) },
@@ -83,7 +83,19 @@ export const TOOLS = [
     run: (t, p) => t.answerDialog(p.action === 'accept', p.text) },
 ];
 
+// Packs decide what an MCP client is shown up front. Tool definitions cost context in every agent session, so only
+// `core` is listed by default; everything else stays reachable through the `extra` tool (see mcp.js) at no standing
+// cost. The CLI and the daemon always accept every tool.
+export const PACKS = {
+  core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'eval', 'screenshot', 'report_problem'],
+  page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog'],
+  devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
+  share: ['tabs_all', 'tab_take', 'activity'],
+};
+
 for (const t of TOOLS) {
+  t.pack = Object.keys(PACKS).find((p) => PACKS[p].includes(t.name));
+  if (!t.pack) throw new Error(`Tool ${t.name} is not assigned to a pack.`);
   if (t.on !== 'broker') t.params = { ...t.params, ...LEASE, ...(t.on === 'tab' ? TAB : {}) };
   t.schema = { type: 'object', properties: t.params, required: t.required || [], additionalProperties: false };
 }

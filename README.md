@@ -19,7 +19,7 @@ tabharbor doctor
 
 ### Connect your agents (once)
 
-Every agent gets the same stdio MCP server: command `tabharbor`, argument `mcp`.
+Every agent gets the same stdio MCP server: command `tabharbor`, argument `mcp`. It lists a small core set of tools and reaches the rest on demand (see *Keeping context small*).
 
 | Agent | Setup |
 |---|---|
@@ -86,6 +86,18 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 
 When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
 
+### Keeping context small
+
+Tool definitions take up context in every agent session, so the MCP server lists only the **core** pack (14 tools, about 1,600 tokens) plus one small `extra` tool. Everything else is still available: `extra` with no arguments lists the remaining tools and their parameters, and `extra { tool, args }` runs one. Nothing is lost, and sessions that never need DevTools never pay for them.
+
+| Pack | Tools |
+|---|---|
+| `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `eval`, `screenshot`, `report_problem` |
+| `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog` |
+| `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
+| `share` | `tabs_all`, `tab_take`, `activity` |
+
+To list more up front for an agent that uses them constantly: `tabharbor mcp --tools core,devtools`, or `--tools all` (about 3,600 tokens), or set `TABHARBOR_TOOLS`. The CLI always has every tool and costs no context at all. New capabilities are added as new packs, so they cost nothing until asked for.
 ### Human commands
 
 ```
