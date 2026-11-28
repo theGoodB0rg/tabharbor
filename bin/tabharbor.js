@@ -27,10 +27,25 @@ Agent commands (the same tools the MCP server exposes):
   tabharbor acquire <task> [--browser <name>|isolated] [--owner-pid <pid>] [-q]
   tabharbor <tool> [args] --lease <id>        (or set TABHARBOR_LEASE)
 
-${TOOLS.filter((t) => t.name !== 'acquire').map((t) => `  ${(t.name + ' ' + (t.args || []).map((a) => `<${a}>`).join(' ')).padEnd(26)} ${t.description.split('. ')[0].replace(/\.$/, '')}`).join('\n')}
+${TOOLS.filter((t) => t.name !== 'acquire').map((t) => `  ${(t.name + ' ' + (t.args || []).map((a) => `<${a}>`).join(' ')).padEnd(26)} ${firstSentence(t.description)}`).join('\n')}
 
 Options are --name value (camelCase or kebab-case). --json prints the raw result.
+tabharbor help <tool> shows every option of one tool.
 Config: ${CONFIG_FILE}`;
+
+// The first sentence, not the text up to the first ". ": "e.g. Enter" must not end it.
+function firstSentence(s) { return s.split(/(?<!\b(?:e\.g|i\.e|etc))\.\s/)[0].replace(/\.$/, ''); }
+
+/** Everything about one tool: usage line, full description, every option with its type. */
+function toolHelp(t) {
+  const opts = Object.entries(t.params).map(([k, v]) => {
+    const flag = '--' + k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+    const type = v.enum ? v.enum.join('|') : v.type === 'boolean' ? '' : v.type === 'array' ? '<value…>' : `<${v.type}>`;
+    const tags = [(t.required || []).includes(k) && 'required', (t.args || []).includes(k) && 'or positional'].filter(Boolean);
+    return `  ${(flag + ' ' + type).padEnd(30)} ${v.description || ''}${tags.length ? ` (${tags.join(', ')})` : ''}`;
+  });
+  return `${['tabharbor', t.name, ...(t.args || []).map((a) => ((t.required || []).includes(a) ? `<${a}>` : `[${a}]`))].join(' ')} [options]\n\n${t.description}\n\n${opts.join('\n') || '  (no options)'}`;
+}
 
 /** `--kebab-or-camel value` pairs plus positionals, typed from the tool's schema. */
 function parseArgs(tool, argv) {
@@ -42,7 +57,7 @@ function parseArgs(tool, argv) {
     if (!a.startsWith('--')) { positional.push(a); continue; }
     const key = a.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
     const type = tool?.params[key]?.type;
-    if (tool && !type) fail(`Unknown option ${a} for ${tool.name}`);
+    if (tool && !type) fail(`Unknown option ${a} for ${tool.name}. Its options: tabharbor help ${tool.name}`);
     if (type === 'boolean') params[key] = true;
     else if (type === 'array') { params[key] = []; while (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) params[key].push(argv[++i]); }
     else { const v = argv[++i]; if (v === undefined) fail(`${a} needs a value`); params[key] = type === 'number' ? Number(v) : v; }
@@ -62,6 +77,8 @@ function parseArgs(tool, argv) {
 function fail(msg, code = 1) { console.error(msg); process.exit(code); }
 
 async function main() {
+  if (cmd === 'help' && rest[0]) { const t = TOOL.get(rest[0]); return t ? console.log(toolHelp(t)) : fail(`No tool "${rest[0]}". Run: tabharbor help`); }
+  if (TOOL.has(cmd) && (rest.includes('--help') || rest.includes('-h'))) return console.log(toolHelp(TOOL.get(cmd)));
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') return console.log(HELP);
   if (cmd === '--version' || cmd === 'version') return console.log(pkg.version);
   if (cmd === 'daemon') return (await import('../src/daemon.js')).runDaemon();
@@ -95,7 +112,10 @@ async function main() {
   const c = await Client.connect();
   const r = await c.call(cmd, params);
   c.close();
-  console.log(json ? JSON.stringify(r, null, 2) : quiet && r.lease ? r.lease : r.text);
+  // Each CLI command is its own process, so the lease id has to travel with every later command.
+  const pass = r.lease && `Pass --lease ${r.lease} on every following command, or set TABHARBOR_LEASE=${r.lease}. CLI commands do not remember it; do not acquire again.`;
+  if (pass && quiet) console.error(pass);       // stdout stays just the id, for $env:TABHARBOR_LEASE = tabharbor acquire x -q
+  console.log(json ? JSON.stringify(r, null, 2) : quiet && r.lease ? r.lease : r.text + (pass ? `\n${pass}` : ''));
 }
 
 const dur = (s) => (s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);

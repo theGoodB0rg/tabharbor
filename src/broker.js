@@ -69,16 +69,24 @@ export class Broker {
     return lease;
   }
 
-  async release(leaseId, reason = 'released') {
+  /** @param {string[]} keep tab names to hand over to the user: left open and free, owned by nobody. */
+  async release(leaseId, reason = 'released', keep = []) {
     const lease = this.leases.get(leaseId);
     if (!lease) return false;
+    // Checked before anything is let go, so a typo in keep cannot cost the user the tab they were meant to get.
+    if (keep.length) {
+      if (lease.browser === 'isolated') throw new Err('bad_args', 'Tabs of an isolated lease cannot be kept: the isolated browser closes with its last lease.');
+      for (const name of keep) this.tab(lease, name);
+    }
     this.leases.delete(leaseId);       // first, so nothing new can start on it
     this.#ended.set(leaseId, { task: lease.task, reason, at: Date.now() });
     if (this.#ended.size > 200) this.#ended.delete(this.#ended.keys().next().value);
     const browser = this.#browserOf(lease);
     const cdp = browser?.cdp;
     for (const [name, tab] of lease.tabs) {
-      tab.dispose(`lease ${reason}`);
+      // A kept tab is let go like a taken-over one: detached and left open, never closed or journaled for cleanup.
+      if (keep.includes(name)) tab.borrowed = true;
+      tab.dispose(keep.includes(name) ? 'handed to the user' : `lease ${reason}`);
       this.#owned.delete(tab.targetId);
       await this.#letGo(cdp, tab);
       lease.tabs.delete(name);
@@ -107,7 +115,14 @@ export class Broker {
     // Leaving the lease out is only allowed when it cannot be ambiguous.
     const mine = connId === null ? [] : [...this.leases.values()].filter((l) => l.connId === connId);
     if (mine.length === 1) return mine[0];
-    throw new Err(mine.length ? 'ambiguous_lease' : 'no_lease', mine.length ? `This client holds ${mine.length} leases; pass "lease" explicitly.` : 'No lease. Call acquire first.');
+    if (mine.length) throw new Err('ambiguous_lease', `This client holds ${mine.length} leases; pass "lease" explicitly.`);
+    // "No lease passed" is not "no lease exists". A CLI acquire is detached (each command is a new process), so an
+    // agent that forgot --lease must be told its lease is still alive, or it acquires again and leaks one per retry.
+    const loose = [...this.leases.values()].filter((l) => l.connId === null);
+    if (!loose.length) throw new Err('no_lease', 'No lease was passed and none is active. Call acquire first.');
+    throw new Err('no_lease', `No lease was passed with this call. ${loose.length} lease(s) are active but not tied to this connection `
+      + `(a CLI acquire is never remembered between commands): ${loose.map((l) => `"${l.task}" (${l.id.slice(0, 4)}…)`).join(', ')}. `
+      + 'If one is yours, pass its full id with --lease <id> or set TABHARBOR_LEASE. Do not acquire again.');
   }
 
   /** The task name of a lease that has ended, so calls made on it afterwards are still attributed in the audit log. */

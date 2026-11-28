@@ -44,6 +44,7 @@ acquire  { task: "check-invoices" }            → lease
 tab_open { url: "https://…" }                  → t1 (opened in the background, no focus stealing)
 snapshot / click / fill / press / wait / eval / screenshot …
 release                                        → all of the lease's tabs close
+release  { keep: ["t1"] }                       → t1 stays open for the user, owned by nobody
 ```
 
 CLI equivalent:
@@ -56,7 +57,7 @@ tabharbor click e3
 tabharbor release
 ```
 
-`tabharbor acquire <task> --browser isolated` gives a clean session instead, and `--profile <name>` picks a Chrome profile. `tabharbor help` lists every tool.
+`tabharbor acquire <task> --browser isolated` gives a clean session instead, and `--profile <name>` picks a Chrome profile. `tabharbor help` lists every tool; `tabharbor help <tool>` shows all of its options. Each CLI command is a separate process, so the lease id must travel with every command (`--lease <id>` or `TABHARBOR_LEASE`); a call without it says which leases exist instead of inviting a second acquire.
 
 ### Several Chrome profiles at once
 
@@ -73,7 +74,7 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 
 | Group | Tools |
 |---|---|
-| Lease | `acquire`, `release` |
+| Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease) |
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |

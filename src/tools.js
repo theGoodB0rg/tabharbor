@@ -20,8 +20,13 @@ export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
     params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15, capped by the machine\'s config).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to every request, as "Name: value" (e.g. a program-required identifier).' } } },
-  { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it.', params: {},
-    run: async (broker, lease) => { await broker.release(lease.id); return 'released; all tabs of this lease are closed'; } },
+  { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease.',
+    params: { keep: { type: 'array', items: S, description: 'Your tabs (t1, t2…) to hand to the user: left open, owned by no task.' } },
+    run: async (broker, lease, p) => {
+      const keep = [...new Set([].concat(p.keep || []))];
+      await broker.release(lease.id, 'released', keep);
+      return keep.length ? `released; left open for the user: ${keep.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed';
+    } },
 
   { name: 'tab_open', on: 'lease', args: ['url'], description: 'Open a new tab owned by your lease (in the background, without taking window focus) and make it current.', params: { url: S },
     run: async (broker, lease, p) => { const r = await broker.openTab(lease, p.url); return `opened ${r.name}\n${r.text}`; } },

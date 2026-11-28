@@ -152,11 +152,24 @@ export class Tab {
     const lines = [];
     this.#refLines = selectors ? [] : null;
     // within: a CSS selector to read only that region of the page instead of the whole document (far fewer tokens).
-    let rootBackendId = null;
+    let rootBackendId = null, region = null, matches = [];
     if (within) {
-      const { objectId } = await this.#resolve(within);
-      rootBackendId = (await this.#send('DOM.describeNode', { objectId })).node.backendNodeId;
+      region = (await this.#resolve(within)).objectId;
+      rootBackendId = (await this.#send('DOM.describeNode', { objectId: region })).node.backendNodeId;
+      // querySelector takes the first match, which on many sites (YouTube has several #contents) is not the one
+      // meant. Every match is measured so the reader is told, never left to read an empty region as an empty page.
+      matches = await this.#inPage(region, `return [...document.querySelectorAll(args[0])].slice(0, 50).map((el) =>
+        ({ chars: (el.innerText || '').replace(/\\s+/g, ' ').trim().length, sel: cssPath(el) }));`, [within]) || [];
     }
+    // Only frames inside the region belong to it; the rest of the page's iframes are not part of what was asked for.
+    const inRegion = async (frameId) => {
+      try {
+        const { backendNodeId } = await this.#send('DOM.getFrameOwner', { frameId });
+        const { object } = await this.#send('DOM.resolveNode', { backendNodeId });
+        const r = await this.#send('Runtime.callFunctionOn', { objectId: region, functionDeclaration: 'function (o) { return this.contains(o); }', arguments: [{ objectId: object.objectId }], returnByValue: true });
+        return r.result?.value === true;
+      } catch { return false; }
+    };
     const { frameTree } = await this.#send('Page.getFrameTree');
     const walkFrames = async (ft, depth, scoped) => {
       let nodes;
@@ -164,7 +177,7 @@ export class Tab {
       catch { lines.push(`${'  '.repeat(depth)}- iframe ${ft.frame.url} (not readable from this tab)`); return; }
       if (depth) lines.push(`${'  '.repeat(depth - 1)}- iframe ${ft.frame.url}:`);
       this.#renderAx(nodes, depth, interactive, lines, this.sessionId, scoped ? rootBackendId : null);
-      for (const child of ft.childFrames || []) await walkFrames(child, depth + 1, false);
+      for (const child of ft.childFrames || []) if (!scoped || !within || await inRegion(child.frame.id)) await walkFrames(child, depth + 1, false);
     };
     await walkFrames(frameTree, 0, true);
     // Cross-origin iframes are out-of-process: they are separate targets with their own session and do NOT appear in
@@ -199,7 +212,17 @@ export class Tab {
     this.#lastSnapshot = lines;
     let body = shown.join('\n');
     if (body.length > maxChars) body = body.slice(0, maxChars) + `\n… truncated at ${maxChars} chars (use interactive:true, within:<selector>, or a larger maxChars)`;
-    return `${this.title}\n${this.url}\n${within ? `(within ${within})\n` : ''}${note}${body || (changes ? '(no changes)' : '(empty page)')}`;
+    let scope = '';
+    if (within) {
+      scope = `(within ${within})\n`;
+      if (matches.length > 1) {
+        const best = matches.reduce((a, m) => (m.chars > a.chars ? m : a), matches[0]);
+        scope += `Note: ${matches.length}${matches.length === 50 ? '+' : ''} elements match ${JSON.stringify(within)}; this is the first (${matches[0].chars} chars of text).`
+          + (best !== matches[0] ? ` The one with the most text is ${JSON.stringify(best.sel)} (${best.chars} chars): pass that as within to read it.` : '') + '\n';
+      }
+    }
+    const empty = changes ? '(no changes)' : within ? `(this region is empty: nothing readable inside ${within}${matches.length > 1 ? ', see the note above' : ''})` : '(empty page)';
+    return `${this.title}\n${this.url}\n${scope}${note}${body || empty}`;
   }
 
   #renderAx(nodes, baseDepth, interactiveOnly, out, session, rootBackendId = null) {
@@ -551,9 +574,44 @@ export class Tab {
       this.#alive();
       const ok = await this.evaluate(cond).catch((e) => { if (e.code === 'dialog_open' || e.code === 'tab_gone') throw e; return false; });
       if (ok === !gone) return `${selector ? 'selector ' + selector : 'text ' + JSON.stringify(text)} ${gone ? 'is gone' : 'is present'}`;
-      if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms; condition not met.`);
+      if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms for ${selector ? 'selector ' + selector : 'text ' + JSON.stringify(text)} to ${gone ? 'go away' : 'appear'}; it did not.${await this.#waitDiagnosis(selector, text)}`);
       await sleep(150);
     }
+  }
+
+  /** What the page did contain when a wait timed out, so a stale selector reads as a stale selector, not a tool fault. */
+  async #waitDiagnosis(selector, text) {
+    const d = await this.evaluate(`(() => {
+      const count = (s) => { try { return document.querySelectorAll(s).length; } catch { return -1; } };
+      const r = { title: document.title, url: location.href, state: document.readyState, iframes: count('iframe'), elements: count('*') };
+      const sel = ${JSON.stringify(selector || null)}, text = ${JSON.stringify(text || null)};
+      if (sel) {
+        r.matches = count(sel);
+        // Each simple piece of the selector's last step, on its own: shows which part no longer exists.
+        const last = sel.trim().split(/\\s+|>|\\+|~/).filter(Boolean).pop() || '';
+        r.parts = (last.match(/[#.]?[A-Za-z_][\\w-]*|\\[[^\\]]+\\]/g) || []).filter((p) => p !== sel).map((p) => [p, count(p)]);
+        // Custom elements are what modern sites are built from; the common ones are the likeliest correct selector.
+        const tags = {};
+        for (const el of document.querySelectorAll('*')) if (el.localName.includes('-')) tags[el.localName] = (tags[el.localName] || 0) + 1;
+        r.custom = Object.entries(tags).sort((a, b) => b[1] - a[1]).slice(0, 6);
+      }
+      if (text) {
+        const body = (document.body && document.body.innerText) || '';
+        r.bodyChars = body.length;
+        r.ignoringCase = body.toLowerCase().includes(text.toLowerCase());
+      }
+      return r;
+    })()`).catch(() => null);
+    if (!d) return '';
+    const out = [`page: ${JSON.stringify(d.title)} (${d.state}), ${d.elements} elements, ${d.iframes} iframe(s)`];
+    if (selector) {
+      out.push(`${selector} matches ${d.matches === -1 ? 'nothing (invalid selector)' : `${d.matches} element(s) now`}`);
+      if (d.parts?.length) out.push(`its parts on their own: ${d.parts.map(([p, n]) => `${p} ${n}`).join(', ')}`);
+      if (d.custom?.length) out.push(`most common custom elements: ${d.custom.map(([t, n]) => `${t} ${n}`).join(', ')}`);
+      if (d.iframes) out.push('wait only looks in the main document, not inside iframes');
+    }
+    if (text) out.push(d.ignoringCase ? `the text IS on the page with different capitalisation (wait is case-sensitive)` : `page text is ${d.bodyChars} chars and does not contain it, in any case`);
+    return '\n' + out.map((l) => '  ' + l).join('\n');
   }
 
   async answerDialog(accept, promptText) {

@@ -337,6 +337,48 @@ test('snapshot scoping and diffing cut tokens: within a region, and changes-only
   await call(1, 'release', { lease: l });
 });
 
+test('snapshot within: several matches are reported with the fuller one, and iframes outside the region are left out', async () => {
+  const l = await acquire(1, 'within');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await call(1, 'eval', { lease: l, js: `document.body.insertAdjacentHTML('beforeend',
+    '<div class="box"></div><iframe src="about:blank"></iframe><section><div class="box"><p>Twenty results here</p></div></section>')` });
+  const first = await call(1, 'snapshot', { lease: l, within: '.box' });
+  assert.match(first, /2 elements match "\.box"; this is the first \(0 chars/);
+  assert.match(first, /this region is empty/); assert.doesNotMatch(first, /iframe/);
+  const sel = JSON.parse(first.match(/most text is ("[^"]+")/)[1]);
+  assert.match(await call(1, 'snapshot', { lease: l, within: sel }), /Twenty results here/);
+  await call(1, 'release', { lease: l });
+});
+
+test('wait: a timeout says what the page did contain', async () => {
+  const l = await acquire(1, 'wait');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await call(1, 'eval', { lease: l, js: `for (let i = 0; i < 3; i++) document.body.append(document.createElement('yt-lockup'))` });
+  await assert.rejects(call(1, 'wait', { lease: l, selector: 'ytd-video.card', timeoutMs: 300 }),
+    (e) => e.code === 'timeout' && /matches 0 element/.test(e.message) && /\.card 0/.test(e.message) && /yt-lockup 3/.test(e.message));
+  await assert.rejects(call(1, 'wait', { lease: l, text: 'NEXT PAGE', timeoutMs: 300 }), (e) => /different capitalisation/.test(e.message));
+  await call(1, 'release', { lease: l });
+});
+
+test('release keep hands a tab to the user: left open and free; a missing lease is told apart from no lease', async () => {
+  const l = await acquire(null, 'handoff', { detached: true });
+  await assert.rejects(call(7, 'tab_list', {}), (e) => e.code === 'no_lease' && /"handoff"/.test(e.message) && /Do not acquire again/.test(e.message));
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=keep` });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=drop` });
+  await assert.rejects(call(1, 'release', { lease: l, keep: ['t9'] }), rejectsWith('tab_gone'));   // nothing let go on a typo
+  assert.match(await call(1, 'release', { lease: l, keep: ['t1'] }), /left open for the user: t1/);
+  await until(async () => !(await human.pages()).some((p) => p.url.includes('id=drop')), 5000, 'unkept tab closed');
+  const kept = (await human.pages()).find((p) => p.url.includes('id=keep'));
+  assert.ok(kept, 'kept tab still open');
+  // Free: another task sees it as nobody's and may take it without stealing.
+  const other = await acquire(1, 'later');
+  assert.match(await call(1, 'tabs_all', { lease: other }), /free\s+.*page keep/);
+  await call(1, 'tab_take', { lease: other, match: 'id=keep' });
+  await call(1, 'release', { lease: other });
+  assert.ok((await human.pages()).some((p) => p.url.includes('id=keep')), 'a taken-over kept tab is still handed back, not closed');
+  await human.send('Target.closeTarget', { targetId: kept.targetId });
+});
+
 test('cross-origin iframe content is read in snapshots and driven through its own session', async () => {
   const l = await acquire(1, 'oopif', { browser: 'isolated' });
   const parent = `${site.url}/parent?src=${encodeURIComponent(site.altUrl + '/inner')}`;   // localhost child inside a 127.0.0.1 parent
