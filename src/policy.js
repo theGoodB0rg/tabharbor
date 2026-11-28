@@ -18,6 +18,19 @@ const SECRET_HEADERS = /^(cookie|set-cookie|authorization|proxy-authorization|x-
 
 export function normalizeUrl(url) { return /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : 'https://' + url; }
 
+/** A proxy a lease routes through (e.g. Caido). "" / none / off / false disable it; a bare host:port becomes an
+ *  http proxy; a scheme (http://, socks5://) is kept. Returns a Chrome proxyServer string, or null. */
+export function normalizeProxy(p) {
+  if (p === true) throw new Err('bad_args', 'proxy must be a host:port string (e.g. "127.0.0.1:8080"), not a boolean.');
+  const s = String(p ?? '').trim();
+  if (!s || /^(none|off|false|0|no)$/i.test(s)) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+    if (!/^[^\s/]+:\d+$/.test(s)) throw new Err('bad_args', `proxy "${p}" must be host:port (e.g. "127.0.0.1:8080") or a full URL (e.g. "socks5://127.0.0.1:1080").`);
+    return 'http://' + s;
+  }
+  return s;
+}
+
 /** "bank.com" matches that host and its subdomains; "*.bank.com" only subdomains. */
 function hostMatch(host, patterns) {
   host = host.toLowerCase();

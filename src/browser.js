@@ -109,6 +109,9 @@ export class Browser {
     const args = [`--user-data-dir=${dir}`, `--remote-debugging-port=${cfg.port || 0}`, '--no-first-run', '--no-default-browser-check'];
     if (cfg.profileDirectory) args.push(`--profile-directory=${cfg.profileDirectory}`);
     if (this.isolated) args.push('--disable-extensions', '--disable-sync', '--no-default-browser-check', '--disable-features=Translate');
+    // When the isolated session routes through a capture proxy (e.g. Caido), its MITM CA is not in Chrome's store;
+    // this throwaway browser accepts it rather than failing every HTTPS page. Never used for the user's real Chrome.
+    if (this.isolated && (this.proxyMode || this.globalCfg.isolated?.proxy)) args.push('--ignore-certificate-errors');
     if (this.isolated && this.globalCfg.isolated.headless) args.push('--headless=new', '--window-size=1280,900');
     args.push(...(cfg.args || []), 'about:blank');
     // The shared browser is the user's: it is detached so it outlives this daemon. Only the isolated one is ours.
@@ -197,9 +200,10 @@ export class Browser {
 /** A throwaway Chrome with an empty temp profile. Each lease gets its own incognito-style context inside it. */
 export class IsolatedBrowser extends Browser {
   isolated = true;
-  constructor(globalCfg) {
+  constructor(globalCfg, proxyMode = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabharbor-iso-'));
     super('isolated', { userDataDir: dir, args: globalCfg.isolated?.args || [] }, globalCfg);
+    this.proxyMode = proxyMode;   // launched to ignore cert errors, so a capture proxy's MITM works
   }
   async destroy() {
     const dir = this.cfg.userDataDir;

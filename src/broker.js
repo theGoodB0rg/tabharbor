@@ -9,7 +9,7 @@ import { Tab } from './tab.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
 import { Audit } from './audit.js';
-import { checkUrl, parseHeader } from './policy.js';
+import { checkUrl, parseHeader, normalizeProxy } from './policy.js';
 
 export class Broker {
   leases = new Map();          // leaseId -> lease
@@ -32,12 +32,18 @@ export class Broker {
   }
 
   // ---- leases -----------------------------------------------------------------------------------------------
-  async acquire({ task, browser, profile, ttlMinutes, ownerPid, allowedSites, rateLimitPerMin, header } = {}, connId = null) {
+  async acquire({ task, browser, profile, ttlMinutes, ownerPid, allowedSites, rateLimitPerMin, header, proxy } = {}, connId = null) {
     if (!task || typeof task !== 'string') throw new Err('bad_args', 'acquire needs a short task name.');
     const name = browser || this.cfg.defaultBrowser;
     if (name !== 'isolated' && !this.#browsers.has(name)) {
       throw new Err('unknown_browser', `No browser "${name}". Available: ${[...this.#browsers.keys(), 'isolated'].join(', ')}`);
     }
+    // A capture proxy (e.g. Caido) is only for the isolated browser: rerouting the user's own logged-in Chrome
+    // through a MITM proxy would capture their personal traffic, so it is refused. Isolated uses the given proxy,
+    // else the configured default. "none"/"off" disables the default for this task.
+    const proxyGiven = proxy !== undefined && proxy !== null && proxy !== '';
+    if (proxyGiven && name !== 'isolated') throw new Err('bad_args', 'proxy routes a task\'s traffic through a capture proxy; it is allowed only on browser "isolated", never on the user\'s real Chrome. Acquire with browser: "isolated".');
+    const leaseProxy = name === 'isolated' ? normalizeProxy(proxyGiven ? proxy : this.cfg.isolated?.proxy) : null;
     // The agent may ask for a longer idle timeout, but never past the user's ceiling, and no lease outlives maxLeaseHours.
     const asked = Number(ttlMinutes) > 0 ? Number(ttlMinutes) : this.cfg.leaseTtlMinutes;
     const ttlMin = Math.min(asked, this.cfg.maxLeaseTtlMinutes);
@@ -49,6 +55,7 @@ export class Broker {
       allowed: Array.isArray(allowedSites) ? allowedSites.map((s) => String(s).toLowerCase()) : null,
       rate: rateLimitPerMin > 0 ? { perMin: Number(rateLimitPerMin), burst: 1, tokens: 1, last: Date.now() } : null,
       header: parseHeader(header),
+      proxy: leaseProxy,       // upstream proxy for this isolated lease's browser context (null = direct)
     };
     this.leases.set(lease.id, lease);
     try {   // fail now, explicitly, rather than on the first real command
@@ -295,11 +302,18 @@ export class Broker {
 
   async #connection(lease) {
     let browser = this.#browserOf(lease);
-    if (lease.browser === 'isolated' && !browser) { browser = this.#isolated = new IsolatedBrowser(this.cfg); this.#journal(); }
+    // The isolated browser is launched proxy-capable (it ignores cert errors so a capture proxy's MITM CA is
+    // accepted) when a default proxy is configured or the lease that first needs it asks for one.
+    if (lease.browser === 'isolated' && !browser) { browser = this.#isolated = new IsolatedBrowser(this.cfg, !!(lease.proxy || this.cfg.isolated?.proxy)); this.#journal(); }
     const cdp = await browser.ensure();
     if (!this.#hooked.has(cdp)) { this.#hooked.add(cdp); this.#hook(browser, cdp); await this.#sweepOrphans(browser, cdp); }
     if (lease.browser === 'isolated' && !lease.contextId) {
-      lease.contextId = (await cdp.send('Target.createBrowserContext', { disposeOnDetach: true })).browserContextId;
+      const ctx = { disposeOnDetach: true };
+      if (lease.proxy) {   // per-context: this lease's traffic goes through the proxy; others don't
+        ctx.proxyServer = lease.proxy;
+        if (this.cfg.isolated?.proxyBypassList) ctx.proxyBypassList = this.cfg.isolated.proxyBypassList;
+      }
+      lease.contextId = (await cdp.send('Target.createBrowserContext', ctx)).browserContextId;
     }
     return cdp;
   }

@@ -43,7 +43,13 @@ const DEFAULTS = {
   maxTabsPerLease: 10,
   maxDownloadMB: 500,      // largest file the download tool will save
   ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
-  isolated: { headless: true },
+  isolated: { headless: true, proxy: null, proxyBypassList: null },
+                           // proxy: default upstream proxy for isolated contexts, e.g. "127.0.0.1:8080" (Caido) so an
+                           // agent's browser traffic is captured/replayable/scope-checked. Isolated only; the user's
+                           // real browser is never rerouted. When set, the isolated Chrome ignores cert errors so the
+                           // proxy's MITM CA is accepted (it is a throwaway session).
+                           // proxyBypassList: Chrome proxy bypass rules; set "<-loopback>" to also proxy localhost
+                           // (needed to capture traffic to a local app under test). Default: Chrome's default (bypass loopback).
   blockedSites: [],        // hosts agents may never open, take over or act on, e.g. "mybank.com"
   allowTakeover: true,     // may agents take over tabs that are already open (tab_take)
   allowFileUrls: true,     // may agents open file:// pages

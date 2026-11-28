@@ -141,7 +141,7 @@ tabharbor doctor                 check Chrome, configured browsers, daemon
   "maxTabsPerLease": 10,
   "maxDownloadMB": 500,
   "ffmpegPath": null,
-  "isolated": { "headless": true },
+  "isolated": { "headless": true, "proxy": "127.0.0.1:8080", "proxyBypassList": "<-loopback>" },
   "blockedSites": ["mybank.com"],
   "allowTakeover": true,
   "allowFileUrls": true,
@@ -219,6 +219,16 @@ Research covered Vercel's agent-browser (source at v0.38.1 and main, issue track
 - `header: "X-Audit: me@example.com"` — added to every request the task makes (many programs require an identifying header).
 
 These are enforced in the daemon, so an agent cannot talk its way past them. They are controls for keeping an agent inside the rules of an authorized engagement, not a licence to test systems you are not permitted to.
+
+### Capturing traffic through a proxy (isolated only)
+
+`acquire { browser: "isolated", proxy: "127.0.0.1:8080" }` routes that task's browser traffic through an HTTP proxy — a tool like [Caido](https://caido.io) or Burp — so every request the agent makes is recorded and can be searched, replayed with changes, and scope-checked there. The agent drives the page with Tabharbor; the proxy keeps the evidence trail.
+
+- **Isolated only.** A capture proxy intercepts TLS, so it is never allowed on your real, logged-in Chrome — that would route your personal traffic through a MITM. `proxy` on any non-isolated browser is refused.
+- **Per task.** Each isolated lease gets its own browser context, so one task can be proxied while another is direct. `proxy: "none"` opts a task out of a configured default.
+- **Set a default** for all isolated work with `isolated.proxy` in the config (above). The isolated browser then accepts the proxy's MITM certificate (it is a throwaway session). To also capture traffic to a local app under test, add `isolated.proxyBypassList: "<-loopback>"` (Chrome bypasses loopback otherwise).
+
+This pairs with Caido's own `--enforce-scope`: set the program's scope in Caido, and out-of-scope requests are refused at the proxy as well.
 
 ## Limits to know about
 

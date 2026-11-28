@@ -1,5 +1,5 @@
 // In-process tests of ownership, concurrency and cleanup against a real Chrome.
-import { CHROME_ARGS, TMP, cleanupTmp, outsider, profileDir, sleep, startSite, until } from './helpers.js';
+import { CHROME_ARGS, TMP, cleanupTmp, outsider, profileDir, sleep, startProxy, startSite, until } from './helpers.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { dispatch } from '../src/tools.js';
 import { findChrome } from '../src/config.js';
 
 const cfg = (extra = {}) => ({
-  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'] },
+  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'], proxyBypassList: '<-loopback>' },
   browsers: { main: { userDataDir: profileDir('main'), args: CHROME_ARGS }, second: { userDataDir: profileDir('second'), args: CHROME_ARGS } }, ...extra,
 });
 const wsOf = (name) => { const [port, p] = fs.readFileSync(path.join(profileDir(name), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
@@ -451,6 +451,28 @@ test('scope pack: an allowlist confines the task; a per-task header is sent; val
   for (let i = 0; i < 3; i++) await call(3, 'navigate', { lease: r, url: `${site.url}/page?id=${i}` });
   assert.ok(Date.now() - t0 >= 800, 'rate limit added spacing');
   await call(3, 'release', { lease: r });
+});
+
+test('proxy chain: an isolated lease routes its traffic through a capture proxy; the real browser is never proxied', async () => {
+  const proxy = await startProxy();
+  try {
+    // Isolated lease pointed at the recording proxy: its page load must pass through it.
+    const l = await acquire(1, 'proxied', { browser: 'isolated', proxy: proxy.hostport });
+    assert.equal(broker.leases.get(l).proxy, `http://${proxy.hostport}`, 'bare host:port becomes an http proxy');
+    await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=prox` });
+    assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'page prox');
+    assert.ok(proxy.hits.some((h) => h.includes('/page')), `the proxy should have seen the request; it saw: [${proxy.hits.join(', ')}]`);
+    await call(1, 'release', { lease: l });
+    // A second isolated lease with proxy "none" opts out even if a default were set, and does not go through it.
+    const before = proxy.hits.length;
+    const d = await acquire(2, 'direct', { browser: 'isolated', proxy: 'none' });
+    assert.equal(broker.leases.get(d).proxy, null);
+    await call(2, 'tab_open', { lease: d, url: `${site.url}/page?id=direct` });
+    assert.equal(proxy.hits.length, before, 'a proxy:"none" lease must not route through the proxy');
+    await call(2, 'release', { lease: d });
+    // The user's real browser can never be rerouted through a capture proxy.
+    await assert.rejects(acquire(3, 'noproxy', { proxy: proxy.hostport }), (e) => e.code === 'bad_args' && /isolated/.test(e.message));
+  } finally { proxy.close(); }
 });
 
 test('stats aggregate per-tool output tokens, latency and error rate from the audit log', async () => {

@@ -85,6 +85,24 @@ export async function outsider(wsUrl) {
   };
 }
 
+/** A minimal recording HTTP proxy: notes every proxied request URL and forwards it, so a test can prove an
+ *  isolated lease's traffic went through it (stands in for Caido). HTTP only — the fixture site is HTTP. */
+export function startProxy() {
+  const hits = [];
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      hits.push(req.url);
+      let t; try { t = new URL(req.url); } catch { res.writeHead(400); return res.end('bad'); }
+      const fwd = http.request({ host: t.hostname, port: t.port || 80, path: t.pathname + t.search, method: req.method, headers: req.headers },
+        (pr) => { res.writeHead(pr.statusCode || 502, pr.headers); pr.pipe(res); });
+      fwd.on('error', () => { try { res.writeHead(502); res.end('proxy-fwd-error'); } catch {} });
+      req.pipe(fwd);
+    });
+    server.on('connect', (req, socket) => { hits.push('CONNECT ' + req.url); socket.end(); });
+    server.listen(0, '127.0.0.1', () => resolve({ hostport: `127.0.0.1:${server.address().port}`, hits, close: () => server.close() }));
+  });
+}
+
 export async function until(fn, ms = 10000, label = 'condition') {
   const end = Date.now() + ms;
   for (;;) {
