@@ -14,6 +14,8 @@ const KEYS = {
 };
 const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Commands that act on the page. Once one is sent, a timeout no longer means "nothing happened".
+const EFFECT = /^(Input\.|DOM\.setFileInputFiles|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog))/;
 
 // In-page helpers, prepended to functions that run inside the page.
 const IN_PAGE = `
@@ -48,6 +50,9 @@ export class Tab {
   recorder = null;  // an active recording (record.js), if any
   viewport = null;  // device metrics set by emulate; re-applied after anything that resizes the tab
   gone = null;      // null while alive, otherwise the reason string
+  acted = false;    // set once the current call has sent something that acts on the page (reset per call by tools.js)
+  unsure = null;    // the call last reported as outcome_unknown, until Chrome's late answer settles it
+  onNote = null;    // (text) => void: passes a message to this tab's lease, shown with its next call
   dialog = null;    // a JS dialog waiting for an answer
   url = 'about:blank'; title = '';
 
@@ -63,6 +68,12 @@ export class Tab {
     // Auto-attach to out-of-process iframes so cross-origin frames can be read and driven through their own session.
     this.#on('Target.attachedToTarget', (p) => this.#attachChild(p));
     this.#on('Target.detachedFromTarget', (p) => { for (const [f, s] of this.#oopif) if (s === p.sessionId) this.#oopif.delete(f); });
+    // Chrome answered a command after it had timed out: the action an agent was told might not have happened did.
+    this.#on('late', (p) => {
+      if (!this.unsure) return;
+      this.onNote?.(`your earlier ${this.unsure} (reported outcome_unknown) did reach the page: Chrome answered ${p.method} ${Math.round(p.ms / 1000)}s after it was sent${p.error ? `, with an error (${p.error})` : ''}. Check its effect before repeating it.`);
+      this.unsure = null;
+    });
     await this.#send('Target.setAutoAttach', { autoAttach: true, flatten: true, waitForDebuggerOnStart: false }).catch(() => {});
     await this.#send('Page.enable');
     // Without this a tab that is not the foreground tab of its window ignores clicks and cannot be captured.
@@ -401,7 +412,7 @@ export class Tab {
     const load = this.#once('Page.frameStartedLoading', 250);
     let sent = false;
     try {
-      await act(() => { sent = true; });
+      await act(() => { sent = this.acted = true; });
       await this.#afterAction(load);
       return await this.#after(msg);
     } catch (e) {
@@ -494,6 +505,7 @@ export class Tab {
 
   async fill(target, value) {
     const { objectId, session } = await this.#resolve(target);
+    this.acted = true;   // the next call focuses the field, or sets the option of a select
     const kind = (await this.#send('Runtime.callFunctionOn', {
       objectId, returnByValue: true, arguments: [{ value }],
       functionDeclaration: `function (v) {
@@ -653,7 +665,11 @@ export class Tab {
   }
   #alive() { if (this.gone) throw new Err('tab_gone', `This tab is gone (${this.gone}). Open a new tab; nothing else was touched.`); }
   // session defaults to this tab's main frame; a cross-origin iframe (OOPIF) has its own, threaded through refs.
-  #send(method, params, timeoutMs, session) { this.#alive(); return this.#cdp.send(method, params, session || this.sessionId, timeoutMs); }
+  #send(method, params, timeoutMs, session) {
+    this.#alive();
+    if (EFFECT.test(method)) this.acted = true;
+    return this.#cdp.send(method, params, session || this.sessionId, timeoutMs);
+  }
   #mouse(type, x, y, extra = {}) { return this.#send('Input.dispatchMouseEvent', { type, x, y, ...extra }); }
   #on(event, fn) {
     const wrapped = (params, sessionId) => { if (sessionId === this.sessionId) fn(params); };

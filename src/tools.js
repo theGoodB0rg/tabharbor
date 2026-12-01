@@ -19,7 +19,7 @@ const TARGET = { ...S, description: 'Snapshot ref (e12) or CSS selector.' };
 export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
-    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15, capped by the machine\'s config).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to every request, as "Name: value" (e.g. a program-required identifier).' }, proxy: { ...S, description: 'Isolated browser only: route this task\'s traffic through a capture proxy as "host:port" (e.g. Caido "127.0.0.1:8080"), so every request is recorded and replayable. "none" disables the configured default. Never allowed on the user\'s real Chrome.' } } },
+    params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15, capped by the machine\'s config).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to the task\'s requests, as "Name: value" (e.g. a program-required identifier); only to allowedSites hosts when those are given.' }, proxy: { ...S, description: 'Isolated browser only: route this task\'s traffic through a capture proxy as "host:port" (e.g. Caido "127.0.0.1:8080"), so every request is recorded and replayable. "none" disables the configured default. Never allowed on the user\'s real Chrome.' } } },
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease.',
     params: { keep: { type: 'array', items: S, description: 'Your tabs (t1, t2…) to hand to the user: left open, owned by no task.' } },
     run: async (broker, lease, p) => {
@@ -67,7 +67,7 @@ export const TOOLS = [
   { name: 'text', on: 'tab', description: 'Visible text of the page.', params: { maxChars: N }, run: (t, p) => t.text(p.maxChars) },
   { name: 'click', on: 'tab', args: ['target'], required: ['target'], description: 'Click an element. Fails with "obscured" if something covers it. If the page does not react, retry with via "js" or "keyboard".',
     params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'Default mouse.' } }, run: (t, p) => t.click(p.target, p) },
-  { name: 'fill', on: 'tab', args: ['target', 'value'], required: ['target', 'value'], description: 'Replace the content of a text field, or choose an option of a <select> by value or label.', params: { target: TARGET, value: S }, run: (t, p) => t.fill(p.target, String(p.value)) },
+  { name: 'fill', on: 'tab', args: ['target', 'value'], required: ['target', 'value'], allowEmpty: ['value'], description: 'Replace the content of a text field (value "" clears it), or choose an option of a <select> by value or label.', params: { target: TARGET, value: S }, run: (t, p) => t.fill(p.target, String(p.value)) },
   { name: 'type', on: 'tab', args: ['text'], required: ['text'], description: 'Type text into whatever is focused.', params: { text: S }, run: (t, p) => t.type(String(p.text)) },
   { name: 'press', on: 'tab', args: ['key'], required: ['key'], description: 'Press a key or combo, e.g. Enter, Tab, Escape, ArrowDown, Control+A.', params: { key: S }, run: (t, p) => t.press(p.key) },
   { name: 'hover', on: 'tab', args: ['target'], required: ['target'], description: 'Move the mouse over an element.', params: { target: TARGET }, run: (t, p) => t.hover(p.target) },
@@ -136,6 +136,32 @@ const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screensh
 const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot', 'request', 'cookies']);
 // Tools that reach the network under their own URL, so scope and rate limits apply to them.
 const NETWORKING = new Set(['navigate', 'tab_open', 'reload', 'request', 'tab_take']);
+// Tools whose whole job is to run script in the page: once sent, the script may have run even if no answer came.
+const RUNS_SCRIPT = new Set(['eval', 'request', 'inject']);
+
+/** A command Chrome did not answer in time is not a failure that "did nothing". If anything had already reached the
+ *  page (input, a navigation, page script), the outcome is unknown and the agent is told to check before repeating:
+ *  reporting it as a plain failure is how a chapter got published twice. Otherwise the page is busy and nothing in
+ *  this call changed it. Either way, a late answer from Chrome is passed on as a note (see Tab). */
+function timedOut(e, name, tab) {
+  if (e.code !== 'timeout' || !e.method) return e;
+  const s = Math.round(e.ms / 1000);
+  if (tab.acted || RUNS_SCRIPT.has(name)) {
+    tab.unsure = name;
+    return new Err('outcome_unknown', `${name} reached the page, but Chrome did not confirm it within ${s}s (no answer to ${e.method}; the page is busy or hung). It may well have taken effect. Check the page (snapshot, or eval of the state you expect) before doing it again. If Chrome answers later, you get a note.`);
+  }
+  return new Err('page_busy', `The page did not answer within ${s}s (${e.method}): it is busy (a heavy re-render or a long-running script) or hung. This call changed nothing, but whatever ran just before it may still be in progress. Wait a few seconds and retry; snapshot with within or interactive:true asks less of the page.`);
+}
+
+/** A problem report should never be lost to a wrong field name: any other text given (description, problem…) is
+ *  kept as part of "what". */
+function foldProblem(tool, p) {
+  const extra = Object.entries(p).filter(([k, v]) => !tool.params[k] && typeof v === 'string' && v.trim());
+  if (!extra.length) return p;
+  const out = Object.fromEntries(Object.entries(p).filter(([k]) => tool.params[k]));
+  out.what = [p.what, ...extra.map(([k, v]) => (p.what || extra.length > 1 ? `${k}: ${v}` : v))].filter(Boolean).join('\n\n');
+  return out;
+}
 function describe(name, p, tab) {
   const where = tab ? ` on ${tab.url.slice(0, 100)}` : '';
   if (name === 'navigate' || name === 'tab_open') return `${name} ${p.url || 'about:blank'}`;
@@ -167,8 +193,11 @@ export async function dispatch(broker, connId, name, params = {}) {
 async function execute(broker, connId, name, params, seen) {
   const tool = TOOL.get(name);
   if (!tool) throw new Err('unknown_tool', `No tool "${name}".`);
-  for (const k of tool.required || []) if (params[k] === undefined || params[k] === '') throw new Err('bad_args', `${name} needs "${k}".`);
-  checkArgs(tool, params);
+  if (name === 'report_problem') params = foldProblem(tool, params);
+  checkArgs(tool, params);   // first: a wrong parameter name is the likelier mistake than a missing one
+  for (const k of tool.required || []) {
+    if (params[k] === undefined || params[k] === null || (params[k] === '' && !tool.allowEmpty?.includes(k))) throw new Err('bad_args', `${name} needs "${k}".`);
+  }
   if (params.url && (name === 'navigate' || name === 'tab_open')) checkUrl(broker.cfg, params.url);
   if (name === 'acquire') {
     const l = seen.lease = await broker.acquire(params, params.ownerPid || params.detached ? null : connId);
@@ -195,10 +224,10 @@ async function execute(broker, connId, name, params, seen) {
     if (tool.on === 'lease') out = await tool.run(broker, lease, params);
     else {
       tab = seen.tab = broker.tab(lease, params.tab);
-      seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false;
+      seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false; tab.acted = false;
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
       if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
-      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease));
+      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease)).catch((e) => { throw timedOut(e, name, tab); });
     }
     const res = typeof out === 'string' ? { text: out } : out;
     if (!READ_ONLY.has(name)) broker.record(lease, describe(name, params, tab));

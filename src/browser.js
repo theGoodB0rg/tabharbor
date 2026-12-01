@@ -72,6 +72,7 @@ export class Browser {
   async #connect() {
     const wsUrl = await this.#endpoint();
     const cdp = await Cdp.connect(wsUrl);
+    cdp.defaultTimeoutMs = (Number(this.globalCfg.commandTimeoutSeconds) || 30) * 1000;
     await cdp.send('Target.setDiscoverTargets', { discover: true });
     this.cdp = cdp; this.wsUrl = wsUrl;
     return cdp;

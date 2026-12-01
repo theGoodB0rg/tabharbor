@@ -689,3 +689,59 @@ function isLocked(dir) {
   if (!fs.existsSync(lock)) return false;
   try { fs.closeSync(fs.openSync(lock, 'r+')); return false; } catch { return true; }
 }
+
+test('a timeout after input reached the page is outcome_unknown, a late answer arrives as a note, and a busy page reads as page_busy', async () => {
+  broker.cfg.commandTimeoutSeconds = 1;       // read when the isolated browser connects
+  try {
+    const l = await acquire(1, 'slow-page', { browser: 'isolated' });
+    await call(1, 'tab_open', { lease: l, url: `${site.url}/busy` });
+    // The click is delivered, then the page blocks for 4 s: never "failed", always "check before repeating".
+    await assert.rejects(call(1, 'click', { lease: l, target: '#go' }), (e) => e.code === 'outcome_unknown' && /may well have taken effect/.test(e.message) && /Check the page/.test(e.message));
+    // A read on the still-blocked page changed nothing and says so.
+    await assert.rejects(call(1, 'snapshot', { lease: l }), (e) => e.code === 'page_busy' && /changed nothing/.test(e.message));
+    // Once the page is free, Chrome's late answer for the click is passed on.
+    const note = await until(async () => { const t = await call(1, 'tab_list', { lease: l }); return /did reach the page/.test(t) && t; }, 10000, 'late-answer note');
+    assert.match(note, /Note: t1: your earlier click/);
+    assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'done', 'the click had in fact happened');
+    // Page script that runs past the limit is outcome_unknown too: it may have done its work.
+    await assert.rejects(call(1, 'eval', { lease: l, js: 'const t = Date.now(); while (Date.now() - t < 2500); window.ran = 1' }), rejectsWith('outcome_unknown'));
+    await call(1, 'release', { lease: l });
+  } finally { broker.cfg.commandTimeoutSeconds = 30; }
+});
+
+test('the per-task header reaches a cross-origin API without breaking CORS, stays in scope, and coexists with route rules', async () => {
+  const api = `${site.url}/cors`, apiHost = new URL(site.url).hostname, pageHost = new URL(site.altUrl).hostname;
+  const tagged = async (lease) => JSON.parse(await call(1, 'eval', { lease, js: `fetch(${JSON.stringify(api)}, { method: 'POST', body: '{}' }).then((r) => r.text(), (e) => JSON.stringify({ failed: e.message }))` }));
+  // Scope covers the page and its API: the API call succeeds (no preflight) and carries the header.
+  const l = await acquire(1, 'spa', { browser: 'isolated', allowedSites: [pageHost, apiHost], header: 'X-Audit: bounty-77' });
+  await call(1, 'tab_open', { lease: l, url: `${site.altUrl}/page?id=spa` });
+  const got = await tagged(l);
+  assert.equal(got.failed, undefined, `the cross-origin call must not fail: ${JSON.stringify(got)}`);
+  assert.equal(got['x-audit'], 'bounty-77');
+  // A route rule on the same tab works alongside the header, and the header still goes out.
+  await call(1, 'route', { lease: l, url: '/api', status: 503, body: 'down' });
+  assert.match(await call(1, 'request', { lease: l, url: `${site.altUrl}/api` }), /status: 503/);
+  assert.equal((await tagged(l))['x-audit'], 'bounty-77');
+  assert.match(await call(1, 'route', { lease: l, remove: true }), /removed 1/);
+  assert.equal((await tagged(l))['x-audit'], 'bounty-77', 'removing routes leaves the header in place');
+  await call(1, 'release', { lease: l });
+  // The API host is outside this lease's scope, so the identifying header is not sent there.
+  const s = await acquire(1, 'scoped-out', { browser: 'isolated', allowedSites: [pageHost], header: 'X-Audit: bounty-77' });
+  await call(1, 'tab_open', { lease: s, url: `${site.altUrl}/page?id=spa` });
+  assert.equal((await tagged(s))['x-audit'], undefined);
+  await call(1, 'release', { lease: s });
+});
+
+test('fill "" clears a field; report_problem keeps text given under another name; unknown parameters list the right ones', async () => {
+  const l = await acquire(1, 'small-fixes');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=clear` });
+  await call(1, 'fill', { lease: l, target: '#in', value: 'abc' });
+  await call(1, 'fill', { lease: l, target: '#in', value: '' });
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.getElementById("in").value' }), '');
+  await assert.rejects(call(1, 'fill', { lease: l, target: '#in' }), (e) => e.code === 'bad_args' && /needs "value"/.test(e.message));
+  assert.match(await call(1, 'report_problem', { lease: l, description: 'header broke CORS on a SPA', expected: 'preflights left alone' }), /recorded in/);
+  const text = fs.readFileSync(path.join(process.env.TABHARBOR_HOME, 'problems.md'), 'utf8');
+  assert.match(text, /\*\*What happened:\*\* header broke CORS on a SPA/); assert.match(text, /\*\*Expected:\*\* preflights left alone/);
+  await assert.rejects(call(1, 'click', { lease: l, selector: '#in' }), (e) => e.code === 'bad_args' && /no parameter "selector"\. It takes: target, double, via/.test(e.message));
+  await call(1, 'release', { lease: l });
+});

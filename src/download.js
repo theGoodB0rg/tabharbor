@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Err } from './errors.js';
-import { checkScope, checkUrl, outputPath, rateWait } from './policy.js';
+import { checkScope, checkUrl, headerFor, outputPath, rateWait } from './policy.js';
 
 const MAX_HOPS = 10;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -70,7 +70,7 @@ async function fetchWithSession(tab, url, cfg, lease) {
     checkUrl(cfg, url, 'download'); checkScope(lease, url, 'download');
     await rateWait(lease);
     const { cookies } = await tab.send('Network.getCookies', { urls: [url] });
-    const headers = { ...(ua && { 'user-agent': ua }), ...(cookies.length && { cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }), ...referrer(tab.url, u) };
+    const headers = { ...(ua && { 'user-agent': ua }), ...(cookies.length && { cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }), ...referrer(tab.url, u), ...headerFor(lease?.header, lease?.allowed, url) };
     let res;
     try { res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(300000) }); }
     catch (e) { throw new Err('download_failed', `Could not fetch ${u.host}: ${e.cause?.code || e.message}`); }

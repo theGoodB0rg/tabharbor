@@ -140,6 +140,7 @@ tabharbor doctor                 check Chrome, configured browsers, daemon
   "disconnectIdleMinutes": 0,
   "maxTabsPerLease": 10,
   "maxDownloadMB": 500,
+  "commandTimeoutSeconds": 30,
   "ffmpegPath": null,
   "isolated": { "headless": true, "proxy": "127.0.0.1:8080", "proxyBypassList": "<-loopback>" },
   "blockedSites": ["mybank.com"],
@@ -162,6 +163,7 @@ Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never
 | No silent switch to another tab | A closed or crashed tab makes commands fail with `tab_gone`. The lease's "current tab" is cleared, never re-pointed. |
 | No stale element mix-ups | Element refs are never reused; after navigation, or once their element is removed, they fail with `stale_ref`, which says nothing was done and whether the page moved on by itself. |
 | No false failures | A click or key press that makes its own tab close (a sign-in popup finishing) is reported as done, not as an error an agent might answer by doing it again. |
+| A slow page never reads as "nothing happened" | When Chrome does not answer within `commandTimeoutSeconds` (a busy or hung page), a call that had already sent input, a navigation or page script fails with `outcome_unknown`: it may have taken effect, check before repeating. A call that had sent nothing yet fails with `page_busy`. If Chrome answers later, the task gets a note saying the action did reach the page. |
 | No wrong-element clicks | A click whose target is covered fails with `obscured` instead of landing on the overlay. |
 | No double launch on one profile | One daemon is the only launcher; concurrent requests share one attempt. A profile already open without debugging is refused (`profile_in_use`), never launched again. |
 | No global lock | Commands are serialised per tab only. Different tabs and leases run fully in parallel. |
@@ -216,7 +218,7 @@ Research covered Vercel's agent-browser (source at v0.38.1 and main, issue track
 
 - `allowedSites: ["example.com"]` — the task may only open, request or act on these hosts (and subdomains). Anything else fails with `out_of_scope`.
 - `rateLimitPerMin: 60` — navigations and requests are smoothed to this rate rather than bursting.
-- `header: "X-Audit: me@example.com"` — added to every request the task makes (many programs require an identifying header).
+- `header: "X-Audit: me@example.com"` — added to the task's requests (many programs require an identifying header): to the `allowedSites` hosts when a scope is given, so it never goes to third parties, otherwise to every request. It is added at the network layer, after the page's CORS decision, so a single-page app calling its own API on another origin keeps working (adding it as an ordinary extra header turns those calls into CORS preflights that APIs reject). Preflights are left alone; `download` sends it too.
 
 These are enforced in the daemon, so an agent cannot talk its way past them. They are controls for keeping an agent inside the rules of an authorized engagement, not a licence to test systems you are not permitted to.
 
@@ -256,6 +258,7 @@ src/browser.js     find / launch / connect a Chrome; isolated browser
 src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
 src/devtools.js    console, network log and script injection for a tab
 src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
+src/intercept.js   the one request interceptor per tab: route rules and the task's header
 src/download.js    save files with a tab's login, re-checking policy at every redirect
 src/record.js      video of a tab from the screencast, joined with ffmpeg
 src/format.js      compact rendering of record lists (fewer tokens)

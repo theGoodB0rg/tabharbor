@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { Browser, IsolatedBrowser, reapIsolated, sweepStaleIsolated } from './browser.js';
 import { Tab } from './tab.js';
+import { Interceptor } from './intercept.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
 import { Audit } from './audit.js';
@@ -184,8 +185,10 @@ export class Broker {
       const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       const tab = new Tab(cdp, targetId, sessionId);
       tab.borrowed = borrowed;
+      tab.onNote = (text) => lease.notes.push(`${name}: ${text}`);
       await tab.init();
-      if (lease.header) { await cdp.send('Network.enable', {}, sessionId).catch(() => {}); await cdp.send('Network.setExtraHTTPHeaders', { headers: lease.header }, sessionId).catch(() => {}); }
+      // Not best-effort: a task that must tag its traffic does not get a tab that would send it untagged.
+      if (lease.header) await Interceptor.of(tab).setHeader(lease.header, lease.allowed);
       if (!this.leases.has(lease.id)) throw new Err('no_lease', 'The lease was released while the tab was opening.');
       lease.tabs.set(name, tab);
       return { name, tab };

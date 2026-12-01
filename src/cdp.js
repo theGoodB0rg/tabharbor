@@ -3,8 +3,11 @@
 import { EventEmitter } from 'node:events';
 import { Err } from './errors.js';
 
+const LATE_MS = 10 * 60000;   // how long a timed-out command's answer is still watched for
+
 export class Cdp extends EventEmitter {
-  #ws; #nextId = 0; #pending = new Map(); #closed = false;
+  #ws; #nextId = 0; #pending = new Map(); #late = new Map(); #closed = false;
+  defaultTimeoutMs = 30000;
 
   /** @param {string} wsUrl browser-level endpoint (ws://host:port/devtools/browser[/uuid]) */
   static connect(wsUrl, timeoutMs = 60000) {
@@ -36,14 +39,18 @@ export class Cdp extends EventEmitter {
 
   get closed() { return this.#closed; }
 
-  /** Send a command. `sessionId` scopes it to one attached target. */
-  send(method, params = {}, sessionId, timeoutMs = 30000) {
+  /** Send a command. `sessionId` scopes it to one attached target. A command that times out may still be carried
+   *  out: the page was only slow to answer. If its answer does arrive later, a 'late' event says so (params
+   *  { method, ms, error }, sessionId), so whoever reported "outcome unknown" can tell the agent what happened. */
+  send(method, params = {}, sessionId, timeoutMs = this.defaultTimeoutMs) {
     if (this.#closed) return Promise.reject(new Err('browser_disconnected', 'The browser connection is closed.'));
-    const id = ++this.#nextId;
+    const id = ++this.#nextId, started = Date.now();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new Err('timeout', `${method} did not answer within ${timeoutMs}ms`));
+        this.#late.set(id, { method, sessionId, started });
+        setTimeout(() => this.#late.delete(id), LATE_MS).unref?.();
+        reject(Object.assign(new Err('timeout', `${method} did not answer within ${timeoutMs}ms`), { method, ms: timeoutMs }));
       }, timeoutMs);
       this.#pending.set(id, { resolve, reject, timer, method, sessionId });
       this.#ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
@@ -56,7 +63,11 @@ export class Cdp extends EventEmitter {
     let msg; try { msg = JSON.parse(data); } catch { return; }
     if (msg.id !== undefined) {
       const p = this.#pending.get(msg.id);
-      if (!p) return;
+      if (!p) {
+        const l = this.#late.get(msg.id);
+        if (l) { this.#late.delete(msg.id); this.emit('late', { method: l.method, ms: Date.now() - l.started, error: msg.error?.message }, l.sessionId); }
+        return;
+      }
       this.#pending.delete(msg.id); clearTimeout(p.timer);
       if (msg.error) p.reject(new Err('cdp_error', `${p.method}: ${msg.error.message}`));
       else p.resolve(msg.result);
@@ -80,7 +91,7 @@ export class Cdp extends EventEmitter {
     if (this.#closed) return;
     this.#closed = true;
     for (const p of this.#pending.values()) { clearTimeout(p.timer); p.reject(new Err('browser_disconnected', 'The browser connection closed.')); }
-    this.#pending.clear();
+    this.#pending.clear(); this.#late.clear();
     this.emit('close');
   }
 }

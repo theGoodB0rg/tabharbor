@@ -60,6 +60,15 @@ export async function rateWait(lease, max = 60000) {
   r.tokens = 0; r.last = Date.now();
 }
 
+/** The lease header to add to a request for `url`, or null: every request when the lease has no scope, otherwise
+ *  only requests to its allowed hosts (an identifying header has no business going to third parties). */
+export function headerFor(header, allowed, url) {
+  if (!header) return null;
+  if (!allowed?.length) return header;
+  let host; try { host = new URL(url).hostname; } catch { return null; }
+  return hostMatch(host, allowed) ? header : null;
+}
+
 /** Parse a header given as {Name:value} or "Name: value" into a plain object, or null. */
 export function parseHeader(h) {
   if (!h) return null;
@@ -90,7 +99,7 @@ export function redactHeaders(cfg, headers) {
 export function checkArgs(tool, params) {
   for (const [k, v] of Object.entries(params)) {
     const spec = tool.params[k];
-    if (!spec) { if (k === 'detached') continue; throw new Err('bad_args', `${tool.name} has no parameter "${k}".`); }
+    if (!spec) { if (k === 'detached') continue; throw new Err('bad_args', `${tool.name} has no parameter "${k}". It takes: ${Object.keys(tool.params).join(', ')}.`); }
     if (v === undefined || v === null) continue;
     const ok = spec.type === 'array' ? Array.isArray(v) && v.every((x) => typeof x === 'string') : typeof v === spec.type;
     if (!ok) throw new Err('bad_args', `${tool.name}: "${k}" must be ${spec.type === 'array' ? 'an array of strings' : `a ${spec.type}`}.`);

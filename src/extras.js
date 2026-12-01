@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { Err } from './errors.js';
 import { toText } from './format.js';
 import { outputPath, redactHeaders } from './policy.js';
+import { Interceptor } from './intercept.js';
 
 const DEVICES = {
   'iphone-15': { width: 393, height: 852, mobile: true, ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1' },
@@ -105,24 +106,12 @@ export async function request(tab, { method = 'GET', url, headers, body } = {}, 
 }
 
 // ---- route: block, or replace the response for matching requests --------------------------------------------
-// For testing error states and for stubbing endpoints. Scoped to this tab's session via the Fetch domain. Every
-// paused request is answered, so the page never hangs.
+// For testing error states and for stubbing endpoints. Scoped to this tab's session (see intercept.js).
 export async function route(tab, { url, block, status, body, contentType = 'application/json', remove } = {}) {
-  tab.routes ||= [];
-  if (remove) { const n = tab.routes.length; tab.routes = []; await tab.send('Fetch.disable').catch(() => {}); return `removed ${n} route rule(s)`; }
+  const net = Interceptor.of(tab);
+  if (remove) return `removed ${await net.clearRules()} route rule(s)`;
   if (!url) throw new Err('bad_args', 'route needs a url substring to match (or remove:true).');
   if (!block && status == null && body == null) throw new Err('bad_args', 'route needs block:true, or a status and/or body to return.');
-  if (!tab.routeHandler) {
-    tab.routeHandler = ({ requestId, request: req }) => {
-      const hit = tab.routes.find((r) => req.url.includes(r.url));
-      if (!hit) return tab.send('Fetch.continueRequest', { requestId }).catch(() => {});
-      if (hit.block) return tab.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(() => {});
-      const headers = [{ name: 'content-type', value: hit.contentType }];
-      return tab.send('Fetch.fulfillRequest', { requestId, responseCode: hit.status ?? 200, responseHeaders: headers, body: Buffer.from(hit.body ?? '').toString('base64') }).catch(() => {});
-    };
-    tab.on('Fetch.requestPaused', tab.routeHandler);
-  }
-  tab.routes.push({ url, block, status, body, contentType });
-  await tab.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
-  return `routing ${url}: ${block ? 'blocked' : `${status ?? 200} with ${body ? `${body.length} byte body` : 'empty body'}`} (${tab.routes.length} rule(s) active)`;
+  await net.addRule({ url, block, status, body, contentType });
+  return `routing ${url}: ${block ? 'blocked' : `${status ?? 200} with ${body ? `${body.length} byte body` : 'empty body'}`} (${net.rules.length} rule(s) active)`;
 }
