@@ -39,7 +39,10 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
   const hidden = TOOLS.filter((t) => !listed.includes(t));
   let client = null;
   const daemon = async () => {
-    if (!client || client.closed) client = await Client.connect();
+    if (!client || client.closed) {
+      client = await Client.connect();
+      client.call('hello', { pid: process.pid, ppid: process.ppid, kind: 'mcp' }).catch(() => {});
+    }
     return client;
   };
   const write = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');

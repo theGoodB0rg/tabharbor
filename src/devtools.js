@@ -37,14 +37,25 @@ export class DevTools {
 
   /** A position in this tab's history, to ask afterwards what happened since. */
   mark() { return { req: this.#seq, dl: this.#downloads.at(-1) }; }
+  /** How many requests this tab has started since `mark`. */
+  requestsSince(m) { return this.#seq - m.req; }
+  /** The latest response to `url` since `mark` (matched without its fragment), or null. */
+  responseFor(url, m) {
+    const base = url.split('#')[0];
+    return this.#requests.findLast((x) => Number(x.id.slice(1)) > m.req && x.url.split('#')[0] === base) || null;
+  }
   /** A download this tab started after `mark`: one Chrome announced ({ url, guid }), else a response sent as an
    *  attachment ({ url }). Null if there is none yet. */
   downloadSince(m) {
     const i = this.#downloads.lastIndexOf(m.dl);
     if (this.#downloads[i + 1]) return this.#downloads[i + 1];
-    const r = this.#requests.find((x) => Number(x.id.slice(1)) > m.req
-      && Object.entries(x.responseHeaders || {}).some(([k, v]) => k.toLowerCase() === 'content-disposition' && /attachment/i.test(v)));
-    return r ? { url: r.url } : null;
+    const since = this.#requests.filter((x) => Number(x.id.slice(1)) > m.req);
+    const r = since.find((x) => Object.entries(x.responseHeaders || {}).some(([k, v]) => k.toLowerCase() === 'content-disposition' && /attachment/i.test(v)));
+    if (r) return { url: r.url };
+    // A file that arrived and was then cancelled, with no download announced: something outside the page (a download
+    // manager's extension) took it. The page cannot do that to its own navigation.
+    const s = since.find((x) => /^(canceled|net::ERR_ABORTED|net::ERR_BLOCKED_BY_CLIENT)$/.test(x.failed || '') && x.status >= 200 && x.status < 300 && x.type === 'Document' && !/html|xml/i.test(x.mime || ''));
+    return s ? { url: s.url, stopped: true, mime: s.mime } : null;
   }
 
   console({ level, filter, limit = 50, clear } = {}) {

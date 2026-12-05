@@ -78,14 +78,16 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
-| Navigate | `navigate`, `back`, `forward`, `reload`, `wait` |
-| Read | `snapshot` (accessibility tree with element refs; `interactive`, `selectors`, `within: <selector>` to read one region, `changes: true` for only what changed since last), `text`, `screenshot`, `eval` (uniform record arrays come back as compact rows, not repeated-key JSON) |
+| Navigate | `navigate`, `back`, `forward`, `reload` (each returns on the load event, or once the document is parsed and the network has been quiet for 500 ms, at most `loadWaitSeconds`: apps that never finish loading no longer cost 30 s), `wait` (text, selector, or `url` part, e.g. after a sign-in redirect) |
+| Read | `snapshot` (accessibility tree with element refs; `interactive`, `selectors`, `within: <selector>` to read one region (of several matches, the first visible one with text), `changes: true` for only what changed since last, after the page has settled), `text` (whole page, or `within`), `screenshot`, `eval` (uniform record arrays come back as compact rows, not repeated-key JSON) |
 | Act | `click` (`via: mouse \| js \| keyboard`), `fill`, `type`, `press`, `hover`, `scroll`, `upload`, `dialog` |
 | DevTools | `console` (log, errors, exceptions), `network` (request list; with an id: headers, sent body, response body), `inject` (script that runs now and on every later page load) |
-| Net | `request` (send an HTTP request carrying the page's session), `route` (block or stub matching requests), `cookies` (read / set / delete), `download` (save a file with the tab's login: from a URL, a link, or by clicking something that starts a download) |
+| Net | `request` (send an HTTP request carrying the page's session), `route` (block or stub matching requests in every tab of the lease, including tabs opened later, so a rule set before `tab_open` covers the first load), `cookies` (read / set / delete), `download` (save a file with the tab's login: from a URL, a link, or by clicking something that starts a download) |
 | Device | `emulate` (device or custom viewport + UA, kept across navigations and full-page screenshots), `geolocation`, `timezone`, `offline`, `pdf`, `record` (video of the tab to .mp4 / .webm / .gif; needs ffmpeg) |
 | Feedback | `report_problem` (an agent records that the tool itself misbehaved, with its last audited actions attached, in `~/.tabharbor/problems.md`) |
 | Diagnose | `inspect` (selector, role, attributes, event listeners, what covers the element, every way to activate it), `audit` (structural accessibility check) |
+
+Targets are a snapshot ref (`e12`) or a selector: CSS, or the forms agents bring from other tools, `text=Save`, `button:has-text("Save")` and `form >> nth=1`. Common parameter names from other tools are accepted for the real ones (`selector` for `target`, `expression` for `js`, `timeout` for `timeoutMs`, and so on), so a habit costs no round trip.
 
 Cross-origin iframes (payment forms, embedded logins) are read in snapshots and driven through their own session; a ref inside one activates by script, since mouse coordinates don't cross the process boundary.
 
@@ -119,7 +121,9 @@ tabharbor stats                  per-tool output tokens, latency and error rate
 tabharbor evict <id-prefix|task> reclaim a lease by hand
 tabharbor stop [--force]         stop the daemon (refused while tasks are active unless forced)
 tabharbor problems               problems agents reported about the tool itself (`report_problem`)
-tabharbor doctor                 check Chrome, configured browsers, daemon
+tabharbor doctor [--prune]       check Chrome, configured browsers, daemon; list every MCP helper with its
+                                 parent session and last call. --prune ends helpers whose session has exited
+                                 (add --idle-hours N to also end idle helpers holding no lease)
 ```
 
 ## Configuration (optional)
@@ -141,6 +145,7 @@ tabharbor doctor                 check Chrome, configured browsers, daemon
   "maxTabsPerLease": 10,
   "maxDownloadMB": 500,
   "commandTimeoutSeconds": 30,
+  "loadWaitSeconds": 10,
   "ffmpegPath": null,
   "isolated": { "headless": true, "proxy": "127.0.0.1:8080", "proxyBypassList": "<-loopback>" },
   "blockedSites": ["mybank.com"],
@@ -165,6 +170,11 @@ Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never
 | No false failures | A click or key press that makes its own tab close (a sign-in popup finishing) is reported as done, not as an error an agent might answer by doing it again. |
 | A slow page never reads as "nothing happened" | When Chrome does not answer within `commandTimeoutSeconds` (a busy or hung page), a call that had already sent input, a navigation or page script fails with `outcome_unknown`: it may have taken effect, check before repeating. A call that had sent nothing yet fails with `page_busy`. If Chrome answers later, the task gets a note saying the action did reach the page. |
 | No wrong-element clicks | A click whose target is covered fails with `obscured` instead of landing on the overlay. |
+| No "clicked" for a click the page ignored | After a click, Tabharbor watches for up to 1 s for any effect: a change to the page, a navigation, a new window, a request, a dialog. If there is none, the result says so and names what to try. Form fields are not judged (focusing or ticking one changes no markup). |
+| No "loaded" for a page that never appeared | A navigation that ends without a page (Chrome turned it into a download, or something outside the page such as a download manager's extension took it) fails with `not_shown`: what the URL was (type, size), where the tab still is, and how to save the file. The profile's extensions that can take downloads or block requests are named, read from the profile's own files. |
+| Downloads that cannot be lost | A clicked download is caught from Chrome's per-tab and browser-wide download events (matched to the tab's own frames and the windows it opened), a response sent as an attachment, or a file response that something outside the page stopped. Tabharbor fetches the file itself; Chrome's copy is cancelled only after that worked, and is copied instead when it did not (a single-use link). A blob link the page revokes at once is held for a minute. |
+| Refused writes explained | A file the OS refuses to write (download, screenshot, pdf, recording) fails with `write_blocked` when Windows Controlled Folder Access did it (read from the Defender log: which program, which protected folder, where to save instead), otherwise `write_failed`. |
+| Hung tabs do not vanish from view | A tab that does not close on release is kept on a list, retried, and shown as stuck in `tabs_all`. A new tab that Chrome does not set up in time is retried once with a fresh tab. |
 | No double launch on one profile | One daemon is the only launcher; concurrent requests share one attempt. A profile already open without debugging is refused (`profile_in_use`), never launched again. |
 | No global lock | Commands are serialised per tab only. Different tabs and leases run fully in parallel. |
 | No orphans when an agent crashes | MCP: the agent's exit closes the pipe and the daemon reclaims its leases at once. CLI: `--owner-pid`, plus an idle timeout and a maximum length on every lease. A call on a lease that has ended is told when and why it ended. |
@@ -195,7 +205,7 @@ Tabharbor drives a browser that is signed in to your accounts. The approach is t
 | Secrets in logs | The activity view other agents see never contains typed text. The audit log keeps typed text except for password fields. |
 | Prompt injection from page content | Agents are told in the server instructions that page content is data, not instructions. This reduces the risk; it cannot remove it, which is why the blocklist exists. |
 | Taking over your open tabs | Explicit (`tab_take`), refused for blocked sites, and can be turned off entirely with `allowTakeover: false`. |
-| Files fetched by `download` | Fetched by the daemon with only the cookies Chrome holds for that exact URL. Redirects are followed by hand, and `blockedSites` and the task's scope are checked at every hop, so cookies never follow a redirect to another host. Size is capped (`maxDownloadMB`). No browser-wide download setting is changed. |
+| Files fetched by `download` | Fetched by the daemon with only the cookies Chrome holds for that exact URL. Redirects are followed by hand, and `blockedSites` and the task's scope are checked at every hop, so cookies never follow a redirect to another host. Size is capped (`maxDownloadMB`). On the user's Chrome only download events are switched on (behaviour `default`: where and whether Chrome saves files is unchanged). |
 | Agents holding the browser indefinitely | `maxLeaseTtlMinutes` caps what an agent can ask for; `maxLeaseHours` ends every lease regardless. |
 | Malformed or oversized tool input | Every call is checked against the tool's schema: unknown parameters, wrong types and invalid choices are rejected. |
 
@@ -235,7 +245,7 @@ This pairs with Caido's own `--enforce-scope`: set the program's scope in Caido,
 ## Limits to know about
 
 - Nested cross-origin iframes (an OOPIF inside an OOPIF) are read one level deep.
-- A download started by clicking also lands in Chrome's own Downloads folder when Chrome does not announce it (it is cancelled when it does). `record` needs ffmpeg; without it the frames are kept and their folder is named. `route` mocks and blocks but does not rewrite a real response body mid-flight.
+- A download started by clicking can also land in Chrome's own Downloads folder if it finishes before Tabharbor's own copy (the result then says where). `record` needs ffmpeg; without it the frames are kept and their folder is named. `route` mocks and blocks but does not rewrite a real response body mid-flight.
 - `audit` is a structural check, not a WCAG certification (no colour contrast).
 - `request` runs in the page, so cross-origin targets follow the browser's CORS rules.
 - A tab for a profile you did not use most recently opens in the foreground of that profile's window (a Chrome limitation without an extension).
@@ -258,8 +268,9 @@ src/browser.js     find / launch / connect a Chrome; isolated browser
 src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
 src/devtools.js    console, network log and script injection for a tab
 src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
-src/intercept.js   the one request interceptor per tab: route rules and the task's header
+src/intercept.js   the one request interceptor per tab: the lease's route rules and header
 src/download.js    save files with a tab's login, re-checking policy at every redirect
+src/writeguard.js  explain refused writes (Windows Controlled Folder Access, from the Defender log)
 src/record.js      video of a tab from the screencast, joined with ffmpeg
 src/format.js      compact rendering of record lists (fewer tokens)
 src/broker.js      leases, ownership, take-over, scope, activity log, reaping, crash journal

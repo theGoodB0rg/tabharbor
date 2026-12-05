@@ -18,6 +18,7 @@ export async function runDaemon() {
   log(`daemon ${process.pid} listening on ${PIPE}`);
 
   let nextConn = 0, stopping = false;
+  const conns = new Map();   // connId -> { pid, ppid, kind, since, last, calls }: who is connected, for doctor
   const stop = async (why) => {
     if (stopping) return; stopping = true;
     log(`stopping: ${why}`);
@@ -28,7 +29,10 @@ export async function runDaemon() {
   };
 
   const admin = {
-    status: () => ({ pid: process.pid, uptimeSeconds: Math.round(process.uptime()), ...broker.status() }),
+    status: () => ({ pid: process.pid, uptimeSeconds: Math.round(process.uptime()), ...broker.status(),
+      clients: [...conns].map(([id, c]) => ({ ...c, leases: [...broker.leases.values()].filter((l) => l.connId === id).map((l) => l.task) })) }),
+    // An MCP helper says which process it is, so doctor can tie a connection to a process and its parent session.
+    hello: ({ pid, ppid, kind }, connId) => { Object.assign(conns.get(connId), { pid: Number(pid) || null, ppid: Number(ppid) || null, kind: String(kind || '') }); return { ok: true }; },
     evict: async ({ match }) => ({ evicted: await broker.evict(String(match || '')) }),
     stop: ({ force }) => {
       // Stopping would close other tasks' tabs, so it is refused while any task is active unless forced.
@@ -40,6 +44,7 @@ export async function runDaemon() {
 
   server.on('connection', (sock) => {
     const connId = ++nextConn;
+    conns.set(connId, { since: Date.now(), last: null, calls: 0 });
     let buf = '';
     sock.setEncoding('utf8');
     sock.on('data', (chunk) => {
@@ -52,12 +57,13 @@ export async function runDaemon() {
     const handle = async (line) => {
       let req; try { req = JSON.parse(line); } catch { return; }
       let res;
-      try { res = { id: req.id, result: admin[req.method] ? await admin[req.method](req.params || {}) : await dispatch(broker, connId, req.method, req.params) }; }
+      if (!admin[req.method]) { const c = conns.get(connId); c.last = Date.now(); c.calls++; }
+      try { res = { id: req.id, result: admin[req.method] ? await admin[req.method](req.params || {}, connId) : await dispatch(broker, connId, req.method, req.params) }; }
       catch (e) { if (!e.code) log(`internal error in ${req.method}: ${e.stack}`); res = { id: req.id, error: toWire(e) }; }
       if (!sock.destroyed) sock.write(JSON.stringify(res) + '\n');
     };
     sock.on('error', () => {});
-    sock.on('close', () => broker.clientGone(connId));
+    sock.on('close', () => { conns.delete(connId); broker.clientGone(connId); });
   });
 
   process.on('SIGINT', () => stop('SIGINT'));

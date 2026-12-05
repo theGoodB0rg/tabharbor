@@ -337,16 +337,15 @@ test('snapshot scoping and diffing cut tokens: within a region, and changes-only
   await call(1, 'release', { lease: l });
 });
 
-test('snapshot within: several matches are reported with the fuller one, and iframes outside the region are left out', async () => {
+test('snapshot within: of several matches the first visible one with text is read, and iframes outside the region are left out', async () => {
   const l = await acquire(1, 'within');
   await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
   await call(1, 'eval', { lease: l, js: `document.body.insertAdjacentHTML('beforeend',
-    '<div class="box"></div><iframe src="about:blank"></iframe><section><div class="box"><p>Twenty results here</p></div></section>')` });
-  const first = await call(1, 'snapshot', { lease: l, within: '.box' });
-  assert.match(first, /2 elements match "\.box"; this is the first \(0 chars/);
-  assert.match(first, /this region is empty/); assert.doesNotMatch(first, /iframe/);
-  const sel = JSON.parse(first.match(/most text is ("[^"]+")/)[1]);
-  assert.match(await call(1, 'snapshot', { lease: l, within: sel }), /Twenty results here/);
+    '<div class="box"></div><iframe src="about:blank"></iframe><section><div class="box" hidden><p>Hidden text</p></div><div class="box"><p>Twenty results here</p></div></section>')` });
+  const snap = await call(1, 'snapshot', { lease: l, within: '.box' });
+  assert.match(snap, /3 elements match; this is match 3, the first that is visible and has text/);
+  assert.match(snap, /Twenty results here/); assert.doesNotMatch(snap, /iframe|Hidden text/);
+  assert.match(await call(1, 'snapshot', { lease: l, within: '.box >> nth=0' }), /this region is empty/);
   await call(1, 'release', { lease: l });
 });
 
@@ -742,6 +741,79 @@ test('fill "" clears a field; report_problem keeps text given under another name
   assert.match(await call(1, 'report_problem', { lease: l, description: 'header broke CORS on a SPA', expected: 'preflights left alone' }), /recorded in/);
   const text = fs.readFileSync(path.join(process.env.TABHARBOR_HOME, 'problems.md'), 'utf8');
   assert.match(text, /\*\*What happened:\*\* header broke CORS on a SPA/); assert.match(text, /\*\*Expected:\*\* preflights left alone/);
-  await assert.rejects(call(1, 'click', { lease: l, selector: '#in' }), (e) => e.code === 'bad_args' && /no parameter "selector"\. It takes: target, double, via/.test(e.message));
+  await assert.rejects(call(1, 'click', { lease: l, element: '#in' }), (e) => e.code === 'bad_args' && /no parameter "element"\. It takes: target, double, via/.test(e.message));
+  await call(1, 'release', { lease: l });
+});
+
+test('route rules set before the first tab cover its first page load, and every later tab', async () => {
+  const l = await acquire(1, 'route-early', { browser: 'isolated' });
+  assert.match(await call(1, 'route', { lease: l, pattern: '/api', block: true }), /every tab it opens/);   // "pattern" is taken as url
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/dev` });
+  await sleep(500);
+  assert.match(await call(1, 'network', { lease: l, filter: '/api' }), /FAIL/, 'the first load\'s request was blocked');
+  assert.doesNotMatch(await call(1, 'eval', { lease: l, js: 'document.title' }), /api true/);
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/dev` });
+  await sleep(500);
+  assert.match(await call(1, 'network', { lease: l, filter: '/api' }), /FAIL/, 'a second tab is covered too');
+  await call(1, 'route', { lease: l, remove: true });
+  await call(1, 'release', { lease: l });
+});
+
+test('selectors as agents write them, common parameter names, and loose device names', async () => {
+  const l = await acquire(1, 'selectors');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=sel` });
+  await call(1, 'fill', { lease: l, selector: '#in', value: 'a' });                    // "selector" is taken as target
+  await call(1, 'click', { lease: l, target: 'text=Add' });
+  await call(1, 'click', { lease: l, target: 'button:has-text("add")' });
+  await call(1, 'type', { lease: l, target: '#in', text: 'b' });
+  await call(1, 'click', { lease: l, target: 'body >> button >> nth=0' });
+  assert.equal(await call(1, 'eval', { lease: l, expression: 'log.textContent' }), 'a;a;ab;');
+  assert.match(await call(1, 'text', { lease: l, selector: 'h1' }), /^Page sel$/);
+  assert.match(await call(1, 'wait', { lease: l, url: 'id=sel', timeout: 2000 }), /contains/);
+  assert.match(await call(1, 'wait', { lease: l, selector: 'text=Page sel' }), /present/);
+  await assert.rejects(call(1, 'click', { lease: l, target: 'div[' }), rejectsWith('bad_selector'));
+  assert.match(await call(1, 'emulate', { lease: l, device: 'iPhone 14' }), /iphone-15 \(the closest preset to "iPhone 14"\)/);
+  await call(1, 'emulate', { lease: l, reset: true });
+  await call(1, 'release', { lease: l });
+});
+
+test('a click the page ignores says so; a delayed menu is caught by changes; holding two leases names them', async () => {
+  const l = await acquire(1, 'effects');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/menu` });
+  assert.match(await call(1, 'click', { lease: l, target: '#inert' }), /No effect within 1 s/);
+  assert.doesNotMatch(await call(1, 'click', { lease: l, target: '#field' }), /No effect/, 'form fields are not judged');
+  await call(1, 'snapshot', { lease: l, interactive: true });
+  assert.doesNotMatch(await call(1, 'click', { lease: l, target: '#new' }), /No effect/);
+  const diff = await call(1, 'snapshot', { lease: l, interactive: true, changes: true });
+  assert.match(diff, /menuitem "Folder"/); assert.match(diff, /menuitem "File upload"/);
+  const l2 = await acquire(1, 'second-task');
+  await assert.rejects(call(1, 'snapshot', {}), (e) => e.code === 'ambiguous_lease' && e.message.includes(`"effects" ${l}`) && e.message.includes(`"second-task" ${l2}`));
+  await call(1, 'release', { lease: l2 });
+  await call(1, 'release', { lease: l });
+});
+
+test('a page that never finishes loading is usable at once; a file that is not shown is explained, not reported as loaded', async () => {
+  const l = await acquire(1, 'loads');
+  const t0 = Date.now();
+  const opened = await call(1, 'tab_open', { lease: l, url: `${site.url}/slowload` });
+  assert.ok(Date.now() - t0 < 6000, `tab_open took ${Date.now() - t0} ms`);
+  assert.match(opened, /slow/);
+  // Something outside the page (an outsider's interception, standing in for a download manager) stops a PDF response.
+  const o = await outsider(wsOf('main'));
+  const target = (await o.pages()).find((p) => p.url.includes('/slowload'));
+  const { sessionId } = await o.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  await o.send('Fetch.enable', { patterns: [{ urlPattern: '*doc.pdf*', requestStage: 'Response' }] }, sessionId);
+  o.onEvent = (m) => { if (m.method === 'Fetch.requestPaused') o.send('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'Aborted' }, sessionId); };
+  await assert.rejects(call(1, 'navigate', { lease: l, url: `${site.url}/doc.pdf` }), (e) => e.code === 'not_shown' && /still on .*slowload/.test(e.message) && /download with url/.test(e.message));
+  o.close();
+  await call(1, 'release', { lease: l });
+});
+
+test('download: a blob the page revokes at once is still saved', async () => {
+  const dir = path.join(TMP, 'downloads2');
+  const l = await acquire(1, 'dl2', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/dl` });
+  assert.match(await call(1, 'download', { lease: l, target: '#revoked', path: path.join(dir, 'r.txt') }), /saved/);
+  assert.equal(fs.readFileSync(path.join(dir, 'r.txt'), 'utf8'), 'gone at once');
   await call(1, 'release', { lease: l });
 });

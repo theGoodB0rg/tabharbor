@@ -189,6 +189,37 @@ export class Browser {
     const guess = unknown.length === 1 && unclaimed.length === 1 ? { [unknown[0]]: unclaimed[0] } : {};
     return (ctx) => { const f = map.get(ctx) ?? guess[ctx]; return f ? names[f] || f : '?'; };
   }
+  /** Facts about a profile that explain where a download or a page load went. Its enabled extensions that can take a
+   *  download (the downloads permission: download managers such
+   *  as IDM) or stop a request (webRequest / declarativeNetRequest: ad blockers, some download managers), by name.
+   *  Read from the profile's own files, so a vanished download or load can be put down to a named cause. Read-only;
+   *  cached until those files change. Also Chrome's download folder (downloadDir, null = the default). null when the
+   *  browser has no profile on disk (an endpoint). */
+  #ext = new Map();
+  extensions(folder) {
+    if (this.isolated || !this.cfg.userDataDir) return this.isolated ? { downloads: [], blocking: [] } : null;
+    const dir = path.join(this.cfg.userDataDir, folder || this.cfg.profileDirectory || 'Default');
+    const files = ['Secure Preferences', 'Preferences'].map((f) => path.join(dir, f));
+    const stamp = files.map((f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }).join();
+    const hit = this.#ext.get(dir);
+    if (hit?.stamp === stamp) return hit.value;
+    const settings = {};
+    let downloadDir = null;
+    for (const f of files) {
+      try { const j = JSON.parse(fs.readFileSync(f, 'utf8')); Object.assign(settings, j.extensions?.settings); downloadDir ||= j.download?.default_directory || null; } catch {}
+    }
+    const value = { downloads: [], blocking: [], downloadDir };
+    for (const [id, e] of Object.entries(settings)) {
+      if (!e?.manifest || e.disable_reasons?.length || e.state === 0 || e.location === 5) continue;   // 5: component
+      const api = e.active_permissions?.api || e.manifest.permissions || [];
+      const name = extensionName(path.join(dir, 'Extensions'), id, e);
+      if (api.includes('downloads')) value.downloads.push(name);
+      if (api.includes('webRequest') || api.includes('declarativeNetRequest')) value.blocking.push(name);
+    }
+    this.#ext.set(dir, { stamp, value });
+    return value;
+  }
+
   /** Ask the running Chrome to open `url` in a given profile. It appears as a new tab in that profile's window. */
   openInProfile(folder, url) {
     const child = spawn(findChrome(this.globalCfg.chromePath), [`--user-data-dir=${this.cfg.userDataDir}`, `--profile-directory=${folder}`, url], { detached: true, stdio: 'ignore' });
@@ -235,6 +266,18 @@ export async function reapIsolated(dir) {
     try { const cdp = await Cdp.connect(`ws://127.0.0.1:${active.port}${active.wsPath}`, 3000); await cdp.send('Browser.close', {}, undefined, 3000).catch(() => {}); cdp.close(); } catch {}
   }
   await removeDir(dir);
+}
+
+/** An extension's display name. Store extensions often name themselves "__MSG_key__", resolved from their locale files. */
+function extensionName(extDir, id, e) {
+  const raw = String(e.manifest.name || id);
+  const key = /^__MSG_(.+)__$/.exec(raw)?.[1];
+  if (!key) return raw;
+  try {
+    const base = path.isAbsolute(e.path || '') ? e.path : path.join(extDir, e.path || id);
+    const msgs = JSON.parse(fs.readFileSync(path.join(base, '_locales', e.manifest.default_locale || 'en', 'messages.json'), 'utf8'));
+    return Object.entries(msgs).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1]?.message || raw;
+  } catch { return raw; }
 }
 
 async function removeDir(dir) {

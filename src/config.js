@@ -43,6 +43,9 @@ const DEFAULTS = {
   maxTabsPerLease: 10,
   commandTimeoutSeconds: 30, // how long Chrome may take to answer one command before the call reports page_busy or
                            // outcome_unknown (a busy or hung page). An answer that arrives later is passed on as a note.
+  loadWaitSeconds: 10,     // the longest navigate / tab_open wait for a page. Most return far sooner: on the load event,
+                           // or once the document is parsed and the network has been quiet for 500 ms (mail apps
+                           // and Drive never finish loading, so waiting for the load event cost them 30 s each).
   maxDownloadMB: 500,      // largest file the download tool will save
   ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
   isolated: { headless: true, proxy: null, proxyBypassList: null },
@@ -70,7 +73,7 @@ export function loadConfig() {
   }
   const cfg = withDefaults(user);
   if (cfg.browsers.isolated) throw new Err('bad_config', '"isolated" is a reserved browser name.');
-  for (const k of ['leaseTtlMinutes', 'maxLeaseTtlMinutes', 'maxLeaseHours', 'maxTabsPerLease', 'maxDownloadMB', 'commandTimeoutSeconds']) {
+  for (const k of ['leaseTtlMinutes', 'maxLeaseTtlMinutes', 'maxLeaseHours', 'maxTabsPerLease', 'maxDownloadMB', 'commandTimeoutSeconds', 'loadWaitSeconds']) {
     if (!(Number(cfg[k]) > 0)) throw new Err('bad_config', `"${k}" must be a positive number.`);
   }
   if (!cfg.browsers[cfg.defaultBrowser]) throw new Err('bad_config', `defaultBrowser "${cfg.defaultBrowser}" is not defined under "browsers".`);

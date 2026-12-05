@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Err } from './errors.js';
+import { explainWrite } from './writeguard.js';
 import { outputPath } from './policy.js';
 
 const MAX_FRAMES = 20000, MAX_SECONDS = 1800;
@@ -96,5 +97,10 @@ async function encode(rec, file, ext, ffmpeg) {
   if (!err) return;
   rec.discard(true);   // keep the frames so the work is not lost
   if (err === 'missing') throw new Err('ffmpeg_missing', `ffmpeg was not found. Install it, or set "ffmpegPath" in the config. The ${rec.frames.length} frames are kept in ${rec.dir} (list: frames.txt).`);
+  // ffmpeg is a program Controlled Folder Access often does not trust: a refused write is explained, not passed on raw.
+  if (/permission denied|operation not permitted/i.test(err)) {
+    const why = explainWrite(Object.assign(new Error(err), { code: 'EACCES' }), file);
+    throw new Err(why.code, `${why.message} The ${rec.frames.length} frames are kept in ${rec.dir}.`);
+  }
   throw new Err('record_failed', `ffmpeg could not make the video: ${err}. The frames are kept in ${rec.dir}.`);
 }

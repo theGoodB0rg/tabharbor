@@ -49,7 +49,15 @@ const PAGES = {
   // Downloads: a plain link, a script that makes a link and clicks it, and a blob built in the page.
   '/dl': () => `<title>dl</title><a id="link" href="/file">Report</a>
     <button id="scripted" onclick="const a = document.createElement('a'); a.href = '/file?via=script'; a.download = ''; document.body.append(a); a.click()">Download</button>
-    <button id="blob" onclick="const a = document.createElement('a'); a.href = window.URL.createObjectURL(new Blob(['made in page'])); a.id = 'bloblink'; a.textContent = 'blob'; document.body.append(a)">Make</button>`,
+    <button id="blob" onclick="const a = document.createElement('a'); a.href = window.URL.createObjectURL(new Blob(['made in page'])); a.id = 'bloblink'; a.textContent = 'blob'; document.body.append(a)">Make</button>
+    <button id="revoked" onclick="const u = window.URL.createObjectURL(new Blob(['gone at once'])); const a = document.createElement('a'); a.href = u; a.download = 'r.txt'; document.body.append(a); a.click(); window.URL.revokeObjectURL(u); a.remove()">Export</button>
+    <a id="pdf" href="/doc.pdf">Statement</a>`,
+  // A menu that opens a moment after its button is pressed, like Drive's "New"; and a button nothing listens to.
+  '/menu': () => `<title>menu</title><button id="new" onclick="setTimeout(() => document.getElementById('m').hidden = false, 400)">New</button>
+    <div role="menu" hidden></div><div role="menu" id="m" hidden><div role="menuitem" tabindex="0">Folder</div><div role="menuitem" tabindex="0">File upload</div></div>
+    <button id="inert">Does nothing</button><input id="field" aria-label="Field">`,
+  // A page whose load event never fires (an image that never arrives), like a mail app's long polling.
+  '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);
 
@@ -67,6 +75,8 @@ export function startSite() {
       }
       // /file is an attachment that reports which cookies reached it; /hop redirects to wherever ?to= says.
       if (u.pathname === '/file') { res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="report.txt"' }); return res.end(`file body; cookie=${req.headers.cookie || ''}`); }
+      if (u.pathname === '/hang') return;   // never answered
+      if (u.pathname === '/doc.pdf') { res.writeHead(200, { 'content-type': 'application/pdf' }); return res.end('%PDF-1.4 statement'); }
       if (u.pathname === '/hop') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); }
       const page = PAGES[u.pathname];
       const json = JSON_PATHS.has(u.pathname);
@@ -74,7 +84,7 @@ export function startSite() {
       res.end(!page ? 'not found' : json ? page() : '<!doctype html>' + page(Object.fromEntries(u.searchParams)));
     });
     // Bound to all loopback via 0.0.0.0 so both 127.0.0.1 and localhost (a different site, hence an OOPIF) reach it.
-    server.listen(0, '0.0.0.0', () => { const p = server.address().port; resolve({ url: `http://127.0.0.1:${p}`, altUrl: `http://localhost:${p}`, close: () => server.close() }); });
+    server.listen(0, '0.0.0.0', () => { const p = server.address().port; resolve({ url: `http://127.0.0.1:${p}`, altUrl: `http://localhost:${p}`, close: () => { server.closeAllConnections(); server.close(); } }); });
   });
 }
 
@@ -83,14 +93,16 @@ export async function outsider(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   let id = 0; const pending = new Map();
-  ws.onmessage = (m) => { const msg = JSON.parse(m.data); const p = pending.get(msg.id); if (p) { pending.delete(msg.id); msg.error ? p.j(new Error(msg.error.message)) : p.r(msg.result); } };
+  ws.onmessage = (m) => { const msg = JSON.parse(m.data); if (msg.method) return api.onEvent?.(msg); const p = pending.get(msg.id); if (p) { pending.delete(msg.id); msg.error ? p.j(new Error(msg.error.message)) : p.r(msg.result); } };
   const send = (method, params = {}, sessionId) => new Promise((r, j) => { pending.set(++id, { r, j }); ws.send(JSON.stringify({ id, method, params, sessionId })); });
-  return {
+  const api = {
+    onEvent: null,   // (message) => void, for protocol events
     send,
     pages: async () => (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page'),
     open: async (url) => (await send('Target.createTarget', { url })).targetId,
     close: () => ws.close(),
   };
+  return api;
 }
 
 /** A minimal recording HTTP proxy: notes every proxied request URL and forwards it, so a test can prove an

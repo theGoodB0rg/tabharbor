@@ -15,22 +15,34 @@ const DEVICES = {
 };
 
 // ---- emulation ----------------------------------------------------------------------------------------------
-export async function emulate(tab, { device, width, height, mobile, userAgent, reset } = {}) {
+export async function emulate(tab, { device, width, height, deviceScaleFactor = 0, mobile, userAgent, reset } = {}) {
   if (reset) {
     await tab.setViewport(null).catch(() => {});
     await tab.send('Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
     return 'emulation reset to the real device';
   }
-  let w = width, h = height, m = mobile, ua = userAgent;
+  let w = width, h = height, m = mobile, ua = userAgent, name = null;
   if (device) {
-    const d = DEVICES[String(device).toLowerCase()];
-    if (!d) throw new Err('bad_args', `Unknown device "${device}". Known: ${Object.keys(DEVICES).join(', ')}, or pass width/height.`);
+    name = deviceFor(device);
+    const d = DEVICES[name];
     w ??= d.width; h ??= d.height; m ??= d.mobile; ua ??= d.ua;
   }
   if (w == null || h == null) throw new Err('bad_args', 'emulate needs a device, or width and height.');
-  await tab.setViewport({ width: Math.round(w), height: Math.round(h), deviceScaleFactor: 0, mobile: !!m });
+  await tab.setViewport({ width: Math.round(w), height: Math.round(h), deviceScaleFactor, mobile: !!m });
   if (ua) await tab.send('Emulation.setUserAgentOverride', { userAgent: ua });
-  return `emulating ${device || `${w}x${h}`}${m ? ' (mobile)' : ''}${ua ? ' with its user agent' : ''}`;
+  const asked = name && name !== String(device).toLowerCase() ? ` (the closest preset to "${device}")` : '';
+  return `emulating ${name || `${w}x${h}`}${asked}${m ? ' (mobile)' : ''}${ua ? ' with its user agent' : ''}`;
+}
+
+/** The preset for a device as people name it: "iPhone 14", "phone", "Galaxy S23", "tablet", "laptop". */
+function deviceFor(device) {
+  const d = String(device).toLowerCase().trim();
+  if (DEVICES[d]) return d;
+  if (/iphone|ios|^phone$|^mobile$|^smartphone$/.test(d)) return 'iphone-15';
+  if (/pixel|android|galaxy|samsung/.test(d)) return 'pixel-8';
+  if (/ipad|tablet/.test(d)) return 'ipad';
+  if (/desktop|laptop|pc|mac/.test(d)) return 'desktop';
+  throw new Err('bad_args', `Unknown device "${device}". Presets: ${Object.keys(DEVICES).join(', ')} (or "phone", "android", "tablet", "laptop"), or pass width and height.`);
 }
 
 export async function geolocation(tab, { latitude, longitude, accuracy = 20, clear } = {}) {
@@ -106,12 +118,14 @@ export async function request(tab, { method = 'GET', url, headers, body } = {}, 
 }
 
 // ---- route: block, or replace the response for matching requests --------------------------------------------
-// For testing error states and for stubbing endpoints. Scoped to this tab's session (see intercept.js).
-export async function route(tab, { url, block, status, body, contentType = 'application/json', remove } = {}) {
-  const net = Interceptor.of(tab);
-  if (remove) return `removed ${await net.clearRules()} route rule(s)`;
+// For testing error states, stubbing endpoints, or keeping a page from sending something (analytics hits). Rules
+// belong to the lease: they cover every tab it has and every tab it opens later, from that tab's first request.
+export async function route(lease, { url, block, status, body, contentType = 'application/json', remove } = {}) {
+  if (remove) { const n = lease.routes.length; lease.routes = []; await Interceptor.applyAll(lease); return `removed ${n} route rule(s)`; }
   if (!url) throw new Err('bad_args', 'route needs a url substring to match (or remove:true).');
   if (!block && status == null && body == null) throw new Err('bad_args', 'route needs block:true, or a status and/or body to return.');
-  await net.addRule({ url, block, status, body, contentType });
-  return `routing ${url}: ${block ? 'blocked' : `${status ?? 200} with ${body ? `${body.length} byte body` : 'empty body'}`} (${net.rules.length} rule(s) active)`;
+  lease.routes.push({ url, block, status, body, contentType });
+  await Interceptor.applyAll(lease);
+  const tabs = lease.tabs.size ? `its ${lease.tabs.size} open tab(s) and any it opens` : 'every tab it opens, from the first request';
+  return `routing ${url}: ${block ? 'blocked' : `${status ?? 200} with ${body ? `${body.length} byte body` : 'empty body'}`}. ${lease.routes.length} rule(s) active for this lease, covering ${tabs}.`;
 }

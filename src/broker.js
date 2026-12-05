@@ -57,6 +57,7 @@ export class Broker {
       rate: rateLimitPerMin > 0 ? { perMin: Number(rateLimitPerMin), burst: 1, tokens: 1, last: Date.now() } : null,
       header: parseHeader(header),
       proxy: leaseProxy,       // upstream proxy for this isolated lease's browser context (null = direct)
+      routes: [],              // route rules (block / stub), applied to every tab of the lease (see intercept.js)
     };
     this.leases.set(lease.id, lease);
     try {   // fail now, explicitly, rather than on the first real command
@@ -96,7 +97,7 @@ export class Broker {
       if (keep.includes(name)) tab.borrowed = true;
       tab.dispose(keep.includes(name) ? 'handed to the user' : `lease ${reason}`);
       this.#owned.delete(tab.targetId);
-      await this.#letGo(cdp, tab);
+      await this.#letGo(cdp, tab, lease.task);
       lease.tabs.delete(name);
     }
     if (lease.contextId && cdp && !cdp.closed) await cdp.send('Target.disposeBrowserContext', { browserContextId: lease.contextId }, undefined, 5000).catch(() => {});
@@ -123,7 +124,11 @@ export class Broker {
     // Leaving the lease out is only allowed when it cannot be ambiguous.
     const mine = connId === null ? [] : [...this.leases.values()].filter((l) => l.connId === connId);
     if (mine.length === 1) return mine[0];
-    if (mine.length) throw new Err('ambiguous_lease', `This client holds ${mine.length} leases; pass "lease" explicitly.`);
+    if (mine.length) {
+      const age = (l) => `${Math.max(1, Math.round((Date.now() - l.created) / 60000))} min`;
+      throw new Err('ambiguous_lease', `This client holds ${mine.length} leases, so the call does not say which: ${mine.map((l) => `"${l.task}" ${l.id} (acquired ${age(l)} ago, ${l.tabs.size} tab(s))`).join(', ')}. `
+        + 'Pass "lease" with one of these ids, and release the ones you have finished with.');
+    }
     // "No lease passed" is not "no lease exists". A CLI acquire is detached (each command is a new process), so an
     // agent that forgot --lease must be told its lease is still alive, or it acquires again and leaks one per retry.
     const loose = [...this.leases.values()].filter((l) => l.connId === null);
@@ -142,10 +147,27 @@ export class Broker {
     const cdp = await this.#connection(lease);
     const params = { url: 'about:blank', background: true };
     if (lease.contextId) params.browserContextId = lease.contextId;
-    const targetId = lease.profile ? await this.#openInProfile(cdp, lease, params) : (await cdp.send('Target.createTarget', params)).targetId;
-    const { name, tab } = await this.#adopt(cdp, lease, targetId);
+    const create = async () => this.#adopt(cdp, lease, lease.profile ? await this.#openInProfile(cdp, lease, params) : (await cdp.send('Target.createTarget', params)).targetId);
+    let opened;
+    try { opened = await create(); }
+    catch (e) {
+      // A new tab that never answers its first command shares a renderer with a page that is stuck (seen after a
+      // Drive upload was abandoned). #adopt has closed it; one fresh attempt usually lands in a healthy process.
+      if (e.code !== 'timeout') throw e;
+      this.log(`tab_open: ${e.message}; retrying once with a new tab`);
+      try { opened = await create(); }
+      catch (e2) {
+        if (e2.code !== 'timeout') throw e2;
+        throw new Err('browser_busy', `Chrome did not set up a new tab within ${Math.round((e2.ms || 30000) / 1000)}s, twice (${e2.method}). Its page processes are busy or hung.${this.#stuckNote(lease)} Wait a minute and retry, or ask the user to close unresponsive tabs.`);
+      }
+    }
+    const { name, tab } = opened;
     lease.current = name;
-    const text = url ? await tab.run(() => tab.navigate(url)) : 'about:blank';
+    let text = 'about:blank';
+    if (url) {
+      try { text = await tab.run(() => tab.navigate(url)); }
+      catch (e) { if (e.code === 'not_shown' || e.code === 'navigation_blocked') e.message = `opened ${name}, but ${e.message}`; throw e; }
+    }
     return { name, text };
   }
 
@@ -186,9 +208,12 @@ export class Broker {
       const tab = new Tab(cdp, targetId, sessionId);
       tab.borrowed = borrowed;
       tab.onNote = (text) => lease.notes.push(`${name}: ${text}`);
+      tab.loadWaitMs = this.cfg.loadWaitSeconds * 1000;
+      tab.isolated = lease.browser === 'isolated';
+      tab.extensions = this.#browserOf(lease).extensions?.(lease.profile) ?? null;
       await tab.init();
       // Not best-effort: a task that must tag its traffic does not get a tab that would send it untagged.
-      if (lease.header) await Interceptor.of(tab).setHeader(lease.header, lease.allowed);
+      if (lease.header || lease.routes.length) await Interceptor.of(tab, lease).apply();
       if (!this.leases.has(lease.id)) throw new Err('no_lease', 'The lease was released while the tab was opening.');
       lease.tabs.set(name, tab);
       return { name, tab };
@@ -199,11 +224,36 @@ export class Broker {
     }
   }
 
-  /** Give a tab up: close it if this lease created it, otherwise detach and leave it open for its human. */
-  async #letGo(cdp, tab) {
+  /** Give a tab up: close it if this lease created it, otherwise detach and leave it open for its human. A tab that
+   *  does not close (its page is hung) is remembered and retried, never silently left behind. */
+  async #letGo(cdp, tab, task) {
     if (!cdp || cdp.closed) return;
-    const cmd = tab.borrowed ? ['Target.detachFromTarget', { sessionId: tab.sessionId }] : ['Target.closeTarget', { targetId: tab.targetId }];
-    await cdp.send(...cmd, undefined, 5000).catch(() => {});
+    if (tab.borrowed) return void await cdp.send('Target.detachFromTarget', { sessionId: tab.sessionId }, undefined, 5000).catch(() => {});
+    await cdp.send('Target.closeTarget', { targetId: tab.targetId }, undefined, 5000).catch(() => {});
+    // Checked in the background so a release stays fast.
+    this.#stillOpen(cdp, tab.targetId).then((open) => {
+      if (!open) return;
+      this.#stuck.set(tab.targetId, { task, url: tab.url, at: Date.now(), cdp });
+      this.log(`tab ${tab.targetId} of task "${task}" did not close (${tab.url}); will retry`);
+    });
+  }
+  #retrying = false;
+  #stuck = new Map();   // targetId -> { task, url, at, cdp }: tabs that did not close when their lease let them go
+  async #stillOpen(cdp, targetId) {
+    await sleep(300);
+    return cdp.send('Target.getTargetInfo', { targetId }, undefined, 3000).then(() => true, (e) => e.code === 'timeout');
+  }
+  async #retryStuck() {
+    for (const [id, s] of this.#stuck) {
+      if (s.cdp.closed) { this.#stuck.delete(id); continue; }
+      await s.cdp.send('Target.closeTarget', { targetId: id }, undefined, 5000).catch(() => {});
+      if (!await this.#stillOpen(s.cdp, id)) { this.#stuck.delete(id); this.log(`stuck tab ${id} of task "${s.task}" is closed now`); }
+    }
+  }
+  #stuckNote() {
+    if (!this.#stuck.size) return '';
+    const t = (x) => new Date(x.at).toTimeString().slice(0, 5);
+    return ` A tab released earlier did not close and is likely what is hung: ${[...this.#stuck.values()].map((x) => `"${x.task}" at ${t(x)} (${x.url.slice(0, 80)})`).join(', ')}; it is being retried.`;
   }
 
   async closeTab(lease, name) {
@@ -212,7 +262,7 @@ export class Broker {
     tab.dispose('closed by its task');
     lease.tabs.delete(key); this.#owned.delete(tab.targetId); this.#journal();
     if (lease.current === key) lease.current = [...lease.tabs.keys()].pop() || null;
-    await this.#letGo(this.#browserOf(lease)?.cdp, tab);
+    await this.#letGo(this.#browserOf(lease)?.cdp, tab, lease.task);
     return tab.borrowed ? `${key} handed back (left open, it was not opened by this task)` : `closed ${key}`;
   }
 
@@ -227,7 +277,7 @@ export class Broker {
     return pages.map((t) => {
       const own = this.#owned.get(t.targetId);
       return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: profileOf(t.browserContextId),
-        holder: !own ? null : own.lease === lease ? `you (${own.name})` : `task "${own.lease.task}"`, mine: own?.lease === lease, own };
+        holder: !own ? (this.#stuck.has(t.targetId) ? `stuck (task "${this.#stuck.get(t.targetId).task}" released it; it did not close)` : null) : own.lease === lease ? `you (${own.name})` : `task "${own.lease.task}"`, mine: own?.lease === lease, own };
     });
   }
 
@@ -369,6 +419,7 @@ export class Broker {
   // ---- cleanup that does not depend on agents behaving ------------------------------------------------------
   #reap() {
     const now = Date.now();
+    if (this.#stuck.size && !this.#retrying) { this.#retrying = true; this.#retryStuck().finally(() => { this.#retrying = false; }); }
     for (const l of [...this.leases.values()]) {
       if (l.busy) { l.used = now; continue; }
       if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
@@ -451,4 +502,5 @@ export class Broker {
   }
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }

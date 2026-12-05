@@ -1,8 +1,10 @@
 // Save a file with a tab's login. The daemon fetches the file itself, sending only the cookies Chrome holds for that
 // exact URL, and streams it to disk. Redirects are followed by hand so the user's policy and the task's scope are
 // checked again at every hop and cookies are worked out afresh for each one: a cookie never travels to a host it
-// does not belong to. No browser-wide setting (such as Chrome's download folder) is touched.
+// does not belong to. Of Chrome's settings, only its download events are switched on; where and whether Chrome saves
+// files is left as the user set it.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -15,13 +17,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function download(tab, { path: out, url, target, timeoutMs = 15000 } = {}, cfg = {}, lease = null) {
   if (!url && !target) throw new Err('bad_args', 'download needs a url, or a target to take the link from or to click.');
   const dest = outputPath(out, 'download path');
-  let note = '';
   if (!url) {
     // A link or media element already says where the file is; anything else has to be clicked to find out.
     url = await tab.onElement(target, `let u = this.href ?? this.currentSrc ?? this.src; if (typeof u !== 'string') u = u?.baseVal;
       return u && !/^javascript:/i.test(u) && u.split('#')[0] !== location.href.split('#')[0] ? u : null;`);
-    if (!url) ({ url, note } = await clickForDownload(tab, target, timeoutMs));
+    if (!url) return clickDownload(tab, target, timeoutMs, { dest, out, cfg, lease });
   }
+  return save(tab, url, { dest, out, cfg, lease });
+}
+
+/** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name). */
+async function save(tab, url, { dest, out, cfg, lease }) {
   url = new URL(url, tab.url).href;
   const res = await fetchWithSession(tab, url, cfg, lease);
   const max = cfg.maxDownloadMB * 1048576;
@@ -40,20 +46,91 @@ export async function download(tab, { path: out, url, target, timeoutMs = 15000 
     }, fs.createWriteStream(part, { mode: 0o600 }));
     fs.renameSync(part, file);
   } catch (e) { fs.rmSync(part, { force: true }); throw e; }
-  return `saved ${file} (${mb(bytes)}, ${res.headers.get('content-type') || 'unknown type'}) from ${new URL(url).host || url.slice(0, 30)}${note}`;
+  return `saved ${file} (${mb(bytes)}, ${res.headers.get('content-type') || 'unknown type'}) from ${new URL(url).host || url.slice(0, 30)}`;
 }
 
-/** Click a target and catch the download it starts. Chrome's own copy is cancelled where Chrome names it. */
-async function clickForDownload(tab, target, timeoutMs) {
+// Pages often revoke a blob: link the moment they have clicked it, so it is held for a minute and can still be read.
+const HOLD_BLOBS = `(() => { if (URL.__tabharborHeld) return; const revoke = URL.revokeObjectURL.bind(URL);
+  URL.revokeObjectURL = (u) => setTimeout(() => revoke(u), 60000); URL.__tabharborHeld = true; })()`;
+
+/** Click a target and save the file it starts. Whatever announced the file (Chrome's download, a response sent as an
+ *  attachment, or a file response stopped by something outside the page), Tabharbor fetches it itself. Chrome's own
+ *  copy is cancelled only once that has worked, and is used instead when it has not (a single-use link). */
+async function clickDownload(tab, target, timeoutMs, ctx) {
   const mark = tab.dev.mark();
-  await tab.click(target);
-  for (const end = Date.now() + timeoutMs; ;) {
-    const d = tab.dev.downloadSince(mark);
-    if (d) {
-      const cancelled = d.guid ? await tab.cancelDownload(d.guid).then(() => true, () => false) : false;
-      return { url: d.url, note: cancelled ? '' : '\nChrome may also have saved its own copy in its Downloads folder.' };
+  await tab.everyFrame(HOLD_BLOBS);
+  const chrome = await watchDownloads(tab);
+  try {
+    await tab.click(target);
+    let d = await until(async () => (await chrome.find()) || tab.dev.downloadSince(mark), timeoutMs);
+    // A stopped response is also what Chrome's own download looks like for a moment, before Chrome announces it.
+    if (d?.stopped) d = (await until(() => chrome.find(), 1000)) || d;
+    if (!d) throw new Err('no_download', `Clicking ${target} started no download within ${timeoutMs}ms: Chrome announced none and no file arrived. If the page now shows a link, download that; network lists what the page requested.`);
+    let saved, failure;
+    try { saved = await save(tab, d.url, ctx); } catch (e) { if (!d.guid || ['out_of_scope', 'blocked_url', 'blocked_site', 'too_large'].includes(e.code)) throw e; failure = e; }
+    const c = d.guid && chrome.get(d.guid);
+    if (saved) {
+      if (c?.state === 'inProgress') await tab.cancelDownload(d.guid).catch(() => {});
+      if (tab.isolated) { if (c?.filePath) fs.rmSync(c.filePath, { force: true }); return saved; }   // Tabharbor's own temp copy
+      return saved + (c?.state === 'completed' ? `\nChrome had already saved its own copy too${c.filePath ? `: ${c.filePath}` : ', in its download folder'}.`
+        : d.stopped || c?.state === 'canceled' ? `\nThe browser's own download was taken by something outside the page. ${who(tab)}` : '');
     }
-    if (Date.now() > end) throw new Err('no_download', `Clicking ${target} started no download within ${timeoutMs}ms. If the page now shows a link, download that; network lists what the page requested.`);
+    // Fetching it again failed (a single-use link, a blob already gone): Chrome's own copy is the file.
+    if (!chrome.get(d.guid)) throw failure;
+    const done = await until(() => (chrome.get(d.guid)?.state !== 'inProgress' ? chrome.get(d.guid) : null), Math.max(timeoutMs, 120000));
+    const from = done?.state === 'completed' && (done.filePath || guessPath(tab, done.name));
+    if (from && fs.existsSync(from)) {
+      const file = isFolder(ctx.dest, ctx.out) ? freeName(ctx.dest, done.name || path.basename(from)) : ctx.dest;
+      fs.copyFileSync(from, file);
+      if (tab.isolated) fs.rmSync(from, { force: true });   // Tabharbor's own temp copy
+      return `saved ${file} (${mb(fs.statSync(file).size)}) from Chrome's own download of it${tab.isolated ? '' : ` (${from})`}; fetching it again failed: ${firstLine(failure.message)}`;
+    }
+    if (done?.state === 'canceled') throw new Err('download_failed', `${firstLine(failure.message)} Chrome's own download of it was cancelled as well${tab.isolated ? '' : `, by something outside the page. ${who(tab)}`}`);
+    if (done?.state === 'completed') throw new Err('download_failed', `${firstLine(failure.message)} Chrome did save the file itself${done.name ? ` as ${done.name}` : ''}, in its download folder.`);
+    throw failure;
+  } finally { chrome.stop(); }
+}
+
+/** Downloads Chrome reports browser-wide, kept when they come from this tab's frames or from a window it opened. */
+async function watchDownloads(tab) {
+  const seen = new Map(), popups = new Set();
+  const offs = [
+    tab.onBrowser('Browser.downloadWillBegin', (p) => seen.set(p.guid, { guid: p.guid, url: p.url, frameId: p.frameId, name: p.suggestedFilename, state: 'inProgress' })),
+    tab.onBrowser('Browser.downloadProgress', (p) => { const d = seen.get(p.guid); if (d) Object.assign(d, { state: p.state, filePath: p.filePath || d.filePath }); }),
+    tab.onBrowser('Target.targetCreated', ({ targetInfo: t }) => { if (t.openerId === tab.targetId) popups.add(t.targetId); }),
+  ];
+  // On the user's Chrome, "default" changes nothing about where or whether files are saved; it only turns the events
+  // on. The isolated browser is Tabharbor's own, so there Chrome saves into a temp folder (a headless Chrome would
+  // otherwise refuse the download), which gives a copy to fall back on.
+  const ctx = await tab.contextId().catch(() => undefined);
+  const behavior = tab.isolated ? { behavior: 'allowAndName', downloadPath: path.join(os.tmpdir(), 'tabharbor-downloads') } : { behavior: 'default' };
+  await tab.sendBrowser('Browser.setDownloadBehavior', { ...behavior, eventsEnabled: true, ...(ctx && { browserContextId: ctx }) })
+    .catch(() => tab.sendBrowser('Browser.setDownloadBehavior', { ...behavior, eventsEnabled: true })).catch(() => {});
+  return {
+    async find() {
+      if (!seen.size) return null;
+      const frames = await tab.frameIds().catch(() => new Set());
+      return [...seen.values()].find((d) => frames.has(d.frameId) || popups.has(d.frameId)) || null;
+    },
+    get: (guid) => seen.get(guid),
+    stop: () => offs.forEach((off) => off()),
+  };
+}
+
+/** Where Chrome put a finished download when it did not say: its download folder and the name it suggested. */
+function guessPath(tab, name) {
+  if (!name) return null;
+  const dir = tab.extensions?.downloadDir || path.join(os.homedir(), 'Downloads');
+  return path.join(dir, name);
+}
+const firstLine = (s) => String(s).split('\n')[0];
+const who = (tab) => (tab.extensions ? (tab.extensions.downloads.length ? `Extensions in this browser profile that can take downloads: ${tab.extensions.downloads.join(', ')}.` : 'No extension in this browser profile can take downloads.') : '');
+
+async function until(fn, ms) {
+  for (const end = Date.now() + ms; ;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) return null;
     await sleep(150);
   }
 }
@@ -88,7 +165,7 @@ async function fetchBlob(tab, url, cfg) {
     if (b.size > ${cfg.maxDownloadMB * 1048576}) return { tooLarge: b.size };
     const data = await new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = no; f.readAsDataURL(b); });
     return { data, type: b.type };
-  })()`).catch((e) => { throw new Err('download_failed', `The page no longer holds ${url} (blob links die with their page): ${e.message}`); });
+  })()`).catch((e) => { throw new Err('download_failed', `The page no longer holds ${url}: it revoked the blob link, or the page that made it is gone.`); });
   if (r.tooLarge) throw new Err('too_large', `The file is ${mb(r.tooLarge)}, over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB).`);
   return fetch(r.data);
 }

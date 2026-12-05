@@ -9,11 +9,12 @@ import * as extras from './extras.js';
 import { download } from './download.js';
 import { record } from './record.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
+import { explainWrite } from './writeguard.js';
 
 const S = { type: 'string' }, N = { type: 'number' }, B = { type: 'boolean' };
 const LEASE = { lease: { ...S, description: 'Lease id. Optional if you hold exactly one.' } };
 const TAB = { tab: { ...S, description: 'Your tab (t1, t2…). Default: current.' } };
-const TARGET = { ...S, description: 'Snapshot ref (e12) or CSS selector.' };
+const TARGET = { ...S, description: 'Snapshot ref (e12) or selector: CSS, text=Save, button:has-text("Save"), "form >> nth=1".' };
 
 // `args` = positional order for the CLI. `on: 'tab'` handlers receive (tab, params); `on: 'lease'` receive (broker, lease, params).
 export const TOOLS = [
@@ -40,7 +41,7 @@ export const TOOLS = [
     run: async (broker, lease) => (await broker.browserTabs(lease)).map((t) => `${t.id}  ${(t.holder || 'free').padEnd(22)}  ${(t.profile || '-').padEnd(10)}  ${t.title}  ${t.url}`).join('\n') || 'no tabs' },
   { name: 'tab_take', on: 'lease', args: ['match'], required: ['match'],
     description: 'Take over a tab that is already open (for example one the user has open) instead of opening a new one. Only do this when the user asked for it or it clearly serves the task. A tab another task is using is refused unless steal is true. Taken-over tabs are left open when you release.',
-    params: { match: { ...S, description: 'Tab id from tabs_all, or a unique part of its URL or title.' }, steal: { ...B, description: 'Also take a tab another task is currently using (interrupts that task).' } },
+    params: { match: { ...S, description: 'Tab id from tabs_all, or a unique part of its URL or title.' }, steal: { ...B, description: 'Also take a tab another task is currently using (interrupts that task).' } }, aliases: { id: 'match', tab: 'match' },
     run: (broker, lease, p) => broker.adoptTab(lease, p.match, p.steal) },
   { name: 'report_problem', on: 'broker', args: ['what'], required: ['what'],
     description: 'Record that this browser tool itself misbehaved (hang, wrong tab, wrong result, confusing error, missing capability). Not for website errors.',
@@ -64,17 +65,17 @@ export const TOOLS = [
     params: { js: S, remove: B }, run: (t, p) => t.dev.inject(p) },
   { name: 'audit', on: 'tab', description: 'Structural accessibility check of the page: unnamed controls, missing alt text, heading order, duplicate ids, elements that are clickable but not keyboard reachable. Does not check colour contrast.',
     params: {}, run: (t) => t.audit() },
-  { name: 'text', on: 'tab', description: 'Visible text of the page.', params: { maxChars: N }, run: (t, p) => t.text(p.maxChars) },
+  { name: 'text', on: 'tab', description: 'Visible text of the page, or of one region (within).', params: { within: { ...S, description: 'A selector: only the text of that element.' }, maxChars: N }, aliases: { selector: 'within' }, run: (t, p) => t.text(p) },
   { name: 'click', on: 'tab', args: ['target'], required: ['target'], description: 'Click an element. Fails with "obscured" if something covers it. If the page does not react, retry with via "js" or "keyboard".',
     params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'Default mouse.' } }, run: (t, p) => t.click(p.target, p) },
   { name: 'fill', on: 'tab', args: ['target', 'value'], required: ['target', 'value'], allowEmpty: ['value'], description: 'Replace the content of a text field (value "" clears it), or choose an option of a <select> by value or label.', params: { target: TARGET, value: S }, run: (t, p) => t.fill(p.target, String(p.value)) },
-  { name: 'type', on: 'tab', args: ['text'], required: ['text'], description: 'Type text into whatever is focused.', params: { text: S }, run: (t, p) => t.type(String(p.text)) },
+  { name: 'type', on: 'tab', args: ['text'], required: ['text'], description: 'Type text into whatever is focused, or into target after focusing it. Unlike fill, it adds to what is there.', params: { text: S, target: TARGET }, run: (t, p) => t.type(String(p.text), p.target) },
   { name: 'press', on: 'tab', args: ['key'], required: ['key'], description: 'Press a key or combo, e.g. Enter, Tab, Escape, ArrowDown, Control+A.', params: { key: S }, run: (t, p) => t.press(p.key) },
   { name: 'hover', on: 'tab', args: ['target'], required: ['target'], description: 'Move the mouse over an element.', params: { target: TARGET }, run: (t, p) => t.hover(p.target) },
-  { name: 'scroll', on: 'tab', description: 'Scroll an element into view (target) or the page by pixels (dy / dx).', params: { target: TARGET, dy: N, dx: N }, run: (t, p) => t.scroll(p) },
-  { name: 'wait', on: 'tab', description: 'Wait for text or a CSS selector to appear (or disappear with gone:true), or for a fixed time.',
-    params: { text: S, selector: S, gone: B, ms: N, timeoutMs: N }, run: (t, p) => t.wait(p) },
-  { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S },
+  { name: 'scroll', on: 'tab', description: 'Scroll an element into view (target) or the page by pixels (dy / dx).', params: { target: TARGET, dy: N, dx: N }, aliases: { by: 'dy', y: 'dy', x: 'dx' }, run: (t, p) => t.scroll(p) },
+  { name: 'wait', on: 'tab', description: 'Wait for text, a selector, or a URL to appear (or go away with gone:true), or for a fixed time.',
+    params: { text: S, selector: S, url: { ...S, description: 'Part of the address the tab should reach, e.g. after a sign-in redirect.' }, gone: B, ms: N, timeoutMs: N }, aliases: { timeout: 'timeoutMs', urlContains: 'url' }, run: (t, p) => t.wait(p) },
+  { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S }, aliases: { expression: 'js', code: 'js', script: 'js' },
     run: async (t, p) => toText(await t.evaluate(p.js)) },
   { name: 'screenshot', on: 'tab', args: ['path'], description: 'Capture the tab as PNG. With "path" it is saved to that file; otherwise the image is returned.', params: { path: S, fullPage: B },
     run: async (t, p) => {
@@ -91,7 +92,7 @@ export const TOOLS = [
 
   // device pack: make the page behave as another device or environment.
   { name: 'emulate', on: 'tab', description: 'Emulate a device or custom viewport for this tab. Pass a device (iphone-15, pixel-8, ipad, desktop) or width+height; reset:true restores the real device.',
-    params: { device: S, width: N, height: N, mobile: B, userAgent: S, reset: B }, run: (t, p) => extras.emulate(t, p) },
+    params: { device: S, width: N, height: N, deviceScaleFactor: N, mobile: B, userAgent: S, reset: B }, run: (t, p) => extras.emulate(t, p) },
   { name: 'geolocation', on: 'tab', description: 'Override the tab\'s geolocation, or clear it.', params: { latitude: N, longitude: N, accuracy: N, clear: B }, run: (t, p) => extras.geolocation(t, p) },
   { name: 'timezone', on: 'tab', args: ['timezone'], description: 'Override the tab\'s timezone (IANA id, e.g. "Asia/Tokyo").', params: { timezone: S }, run: (t, p) => extras.timezone(t, p) },
   { name: 'offline', on: 'tab', description: 'Put the tab offline (or back online with offline:false).', params: { offline: B }, run: (t, p) => extras.offline(t, p) },
@@ -102,8 +103,8 @@ export const TOOLS = [
   // net pack: work with requests, responses and cookies directly (also the foundation for authorized testing).
   { name: 'request', on: 'tab', args: ['url'], required: ['url'], description: 'Send an HTTP request from the page, carrying its logged-in session (the standard way to call the site\'s own API). Cross-origin targets follow the browser\'s CORS rules. Returns status, headers and body.',
     params: { url: S, method: { ...S, description: 'GET (default), POST, PUT, DELETE…' }, headers: { type: 'object', description: 'Extra request headers.' }, body: { ...S, description: 'Request body.' } }, run: (t, p, cfg) => extras.request(t, p, cfg) },
-  { name: 'route', on: 'tab', args: ['url'], description: 'Block or stub matching requests in this tab (for testing error states or mocking an endpoint). remove:true clears all rules.',
-    params: { url: { ...S, description: 'URL substring to match.' }, block: { ...B, description: 'Fail matching requests.' }, status: { ...N, description: 'Respond with this status instead.' }, body: { ...S, description: 'Respond with this body.' }, contentType: S, remove: B }, run: (t, p) => extras.route(t, p) },
+  { name: 'route', on: 'lease', args: ['url'], description: 'Block or stub matching requests in every tab of your lease, including tabs opened later: set it before tab_open to cover the first page load (e.g. to keep analytics hits from being sent). remove:true clears all rules.',
+    params: { url: { ...S, description: 'URL substring to match.' }, block: { ...B, description: 'Fail matching requests.' }, status: { ...N, description: 'Respond with this status instead.' }, body: { ...S, description: 'Respond with this body.' }, contentType: S, remove: B }, aliases: { pattern: 'url', tab: null }, run: (broker, lease, p) => extras.route(lease, p) },
   { name: 'cookies', on: 'tab', description: 'Read, set or delete cookies for this tab. Values are hidden unless the config allows showing them.',
     params: { action: { ...S, enum: ['get', 'set', 'delete'], description: 'Default get.' }, name: S, value: S, url: S, domain: S, path: S }, run: (t, p, cfg) => extras.cookies(t, p, cfg) },
   { name: 'download', on: 'tab', args: ['path'], required: ['path'], description: 'Save a file with the tab\'s login to path (an absolute file, or a folder to keep the server\'s file name). Give url, or a target: a link/image is fetched directly, anything else is clicked and the download it starts is caught.',
@@ -162,6 +163,20 @@ function foldProblem(tool, p) {
   out.what = [p.what, ...extra.map(([k, v]) => (p.what || extra.length > 1 ? `${k}: ${v}` : v))].filter(Boolean).join('\n\n');
   return out;
 }
+/** Parameter names agents commonly reach for (taken from the audit log) are accepted for the real ones, so a habit
+ *  from another tool costs no extra round trip. A tool that takes a target also takes it as "selector". */
+function unalias(tool, params) {
+  const map = { ...(tool.params.target && !tool.params.selector && { selector: 'target' }), ...tool.aliases };
+  let out = params;
+  for (const [from, to] of Object.entries(map)) {
+    if (!(from in params) || tool.params[from]) continue;
+    if (out === params) out = { ...params };
+    const v = out[from]; delete out[from];
+    if (to && out[to] === undefined) out[to] = v;
+  }
+  return out;
+}
+
 function describe(name, p, tab) {
   const where = tab ? ` on ${tab.url.slice(0, 100)}` : '';
   if (name === 'navigate' || name === 'tab_open') return `${name} ${p.url || 'about:blank'}`;
@@ -194,6 +209,7 @@ async function execute(broker, connId, name, params, seen) {
   const tool = TOOL.get(name);
   if (!tool) throw new Err('unknown_tool', `No tool "${name}".`);
   if (name === 'report_problem') params = foldProblem(tool, params);
+  params = unalias(tool, params);
   checkArgs(tool, params);   // first: a wrong parameter name is the likelier mistake than a missing one
   for (const k of tool.required || []) {
     if (params[k] === undefined || params[k] === null || (params[k] === '' && !tool.allowEmpty?.includes(k))) throw new Err('bad_args', `${name} needs "${k}".`);
@@ -227,7 +243,7 @@ async function execute(broker, connId, name, params, seen) {
       seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false; tab.acted = false;
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
       if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
-      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease)).catch((e) => { throw timedOut(e, name, tab); });
+      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease)).catch((e) => { throw explainWrite(timedOut(e, name, tab)); });
     }
     const res = typeof out === 'string' ? { text: out } : out;
     if (!READ_ONLY.has(name)) broker.record(lease, describe(name, params, tab));

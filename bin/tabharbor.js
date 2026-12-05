@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TOOLS, TOOL } from '../src/tools.js';
@@ -19,7 +20,9 @@ const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, n
   tabharbor log [-n 50] [--task x]   the audit log: every action every agent took, and its outcome
   tabharbor problems                 problems agents reported about this tool, for refinement
   tabharbor stats                    per-tool output tokens, latency and error rate (efficiency over time)
-  tabharbor doctor                   check Chrome, browsers and the daemon
+  tabharbor doctor [--prune]         check Chrome, browsers and the daemon, and list every MCP helper process
+                                     with its parent session; --prune ends helpers whose session has exited
+                                     (--idle-hours N also ends helpers idle that long that hold no lease)
   tabharbor evict <id-prefix|task>   reclaim a lease by hand and close its tabs
   tabharbor stop [--force]           stop the daemon (refused while tasks are active unless --force)
 
@@ -143,9 +146,53 @@ async function doctor() {
     console.log(`browser ${name}${name === cfg.defaultBrowser ? ' (default)' : ''}: ${p.state} — ${p.detail}`);
   }
   const c = await Client.connect(false).catch(() => null);
+  let s = null;
   if (!c) console.log('daemon: not running (it starts automatically on first use)');
-  else { const s = await c.call('status'); c.close(); console.log(`daemon: running, pid ${s.pid}, ${s.leases.length} lease(s)`); }
+  else { s = await c.call('status'); c.close(); console.log(`daemon: running, pid ${s.pid}, ${s.leases.length} lease(s)`); }
+  await helpers(s?.clients || [], s?.pid);
   console.log(`state dir ${HOME}   daemon log ${LOG_FILE}   audit log ${AUDIT_FILE}`);
+}
+
+/** Every `tabharbor mcp` helper on this machine: which session started it, whether that session still runs, when it
+ *  last used the browser, and what it holds. Helpers end with their session; one whose session has gone is listed
+ *  as orphaned and can be ended with --prune. */
+async function helpers(clients, daemonPid) {
+  const procs = processList();
+  if (!procs) return console.log('mcp helpers: cannot list processes on this system');
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const mine = procs.filter((p) => /tabharbor(\.js)?["']?\s+mcp\b/i.test(p.cmd) && p.pid !== process.pid);
+  const idleHours = rest.includes('--idle-hours') ? Number(rest[rest.indexOf('--idle-hours') + 1]) : null;
+  const ago = (ms) => dur(Math.round((Date.now() - ms) / 1000)) + ' ago';
+  console.log(`mcp helpers: ${mine.length}`);
+  const prune = [];
+  for (const p of mine) {
+    const parent = byPid.get(p.ppid), conn = clients.find((k) => k.pid === p.pid);
+    const orphan = !parent;
+    const idle = conn ? Date.now() - (conn.last || conn.since) : Date.now() - p.started;
+    const holds = conn?.leases?.length ? `holds ${conn.leases.map((t) => `"${t}"`).join(', ')}` : 'holds no lease';
+    console.log(`  pid ${String(p.pid).padEnd(6)} started ${ago(p.started).padEnd(9)} ${String(Math.round(p.mem / 1048576)).padStart(4)} MB  `
+      + `session: ${parent ? `${parent.name} pid ${parent.pid}` : `pid ${p.ppid} (exited)`}  `
+      + `${conn ? `last call ${conn.last ? ago(conn.last) : 'never'}` : 'no calls recorded by this daemon'}, ${holds}${orphan ? '  ORPHANED' : ''}`);
+    if (orphan || (idleHours > 0 && idle > idleHours * 3600000 && !conn?.leases?.length)) prune.push(p);
+  }
+  if (!rest.includes('--prune')) { if (prune.length) console.log(`  ${prune.length} can be ended: tabharbor doctor --prune`); return; }
+  for (const p of prune) { try { process.kill(p.pid); console.log(`  ended helper ${p.pid}`); } catch (e) { console.log(`  could not end ${p.pid}: ${e.code}`); } }
+  if (!prune.length) console.log('  nothing to prune');
+}
+
+/** [{ pid, ppid, name, cmd, started (ms), mem (bytes) }] for every process, or null. */
+function processList() {
+  if (process.platform === 'win32') {
+    const ps = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; name=$_.Name; cmd=$_.CommandLine; started=[long]($_.CreationDate.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds; mem=$_.WorkingSetSize } } | ConvertTo-Json -Compress";
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 64 << 20 });
+    try { return JSON.parse(r.stdout).map((p) => ({ ...p, cmd: p.cmd || '', mem: Number(p.mem) || 0 })); } catch { return null; }
+  }
+  const r = spawnSync('ps', ['-eo', 'pid=,ppid=,rss=,etimes=,comm=,args='], { encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  return r.stdout.trim().split('\n').map((l) => {
+    const [pid, ppid, rss, et, name, ...args] = l.trim().split(/\s+/);
+    return { pid: +pid, ppid: +ppid, name, cmd: args.join(' '), started: Date.now() - et * 1000, mem: rss * 1024 };
+  });
 }
 
 main().catch((e) => fail(e.code ? `${e.code}: ${e.message}` : e.stack || String(e)));

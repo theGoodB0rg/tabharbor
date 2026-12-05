@@ -18,7 +18,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const EFFECT = /^(Input\.|DOM\.setFileInputFiles|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog))/;
 
 // In-page helpers, prepended to functions that run inside the page.
-const IN_PAGE = `
+const IN_PAGE = String.raw`
   function cssPath(el) {
     const parts = [];
     for (; el && el.nodeType === 1; el = el.parentElement) {
@@ -40,7 +40,33 @@ const IN_PAGE = `
     for (let n = hit; n; n = n.parentNode || n.host) if (n === el) return null;
     for (let n = el; n; n = n.parentNode || n.host) if (n === hit) return null;
     return brief(hit);
-  }`;
+  }
+  function shown(el) { return el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0; }
+  // Selectors as agents write them: CSS, plus text=Save, button:has-text("Save") and "form >> nth=1" chains.
+  function findAll(sel, root) {
+    root = root || document;
+    if (!/>>|^text=|:has-text\(/.test(sel)) return [...root.querySelectorAll(sel)];
+    let scope = [root];
+    for (const part of sel.split(/\s*>>\s*/)) {
+      const nth = /^nth=(-?\d+)$/.exec(part);
+      if (nth) { const el = scope.at(Number(nth[1])); scope = el ? [el] : []; continue; }
+      const t = /^text=(.*)$/s.exec(part), h = /^(.*?):has-text\((.*)\)$/s.exec(part);
+      scope = [...new Set(scope.flatMap((r) => (t ? byText(r, '*', t[1], true) : h ? byText(r, h[1] || '*', h[2], false) : [...r.querySelectorAll(part)])))];
+    }
+    return scope.filter((el) => el.nodeType === 1);
+  }
+  // Elements containing the text (case-insensitive; a quoted text= is an exact match), innermost and visible first:
+  // the button, not the form around it. textContent is used to find them because innerText would lay out every node.
+  function byText(root, css, raw, exactIfQuoted) {
+    const q = /^\s*(["'])(.*)\1\s*$/s.exec(raw);
+    const want = (q ? q[2] : raw).replace(/\s+/g, ' ').trim().toLowerCase();
+    const norm = (el) => (el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const hits = [...root.querySelectorAll(css)].filter((el) => !/^(script|style|noscript|template|head|title)$/.test(el.localName)
+      && (q && exactIfQuoted ? norm(el) === want : norm(el).includes(want)));
+    const inner = css === '*' ? hits.filter((el) => !hits.some((o) => o !== el && el.contains(o))) : hits;
+    return inner.sort((a, b) => shown(b) - shown(a));
+  }
+  function pick(sel) { const all = findAll(sel); return all.find(shown) || all[0] || null; }`;
 
 export class Tab {
   #cdp; #refs = new Map(); #refByNode = new Map(); #nextRef = 0; #queue = Promise.resolve(); #listeners = []; #dialogWaiters = new Set();
@@ -54,6 +80,10 @@ export class Tab {
   unsure = null;    // the call last reported as outcome_unknown, until Chrome's late answer settles it
   onNote = null;    // (text) => void: passes a message to this tab's lease, shown with its next call
   dialog = null;    // a JS dialog waiting for an answer
+  isolated = false;     // in Tabharbor's own throwaway browser, not the user's
+  loadWaitMs = 10000;   // the longest navigate waits for a page (config loadWaitSeconds); set by the broker
+  extensions = null;    // { downloads: [names], blocking: [names] }: extensions in this tab's profile that can take
+                        // downloads or stop requests, so a vanished download or load can be explained; set by the broker
   url = 'about:blank'; title = '';
 
   constructor(cdp, targetId, sessionId) { this.#cdp = cdp; this.targetId = targetId; this.sessionId = sessionId; }
@@ -89,10 +119,24 @@ export class Tab {
   /** Run `body` (a function body; `this` is the element, `args` the arguments) on a ref or CSS target in the page. */
   async onElement(target, body, args = []) { const { objectId, session } = await this.#resolve(target); return this.#inPage(objectId, body, args, session); }
 
-  /** Cancel Chrome's own copy of a download this tab started (the guid comes from this tab's downloadWillBegin). */
-  async cancelDownload(guid) {
-    const { browserContextId } = (await this.#cdp.send('Target.getTargetInfo', { targetId: this.targetId })).targetInfo;
-    await this.#cdp.send('Browser.cancelDownload', { guid, browserContextId });
+  /** Cancel Chrome's own copy of a download this tab started. */
+  async cancelDownload(guid) { await this.#cdp.send('Browser.cancelDownload', { guid, browserContextId: await this.contextId() }); }
+  async contextId() { return (await this.#cdp.send('Target.getTargetInfo', { targetId: this.targetId })).targetInfo.browserContextId; }
+
+  // Chrome reports some things only browser-wide (downloads, new windows). These are read here and matched to this
+  // tab by frame or opener, so a task still only ever learns about what its own tab did.
+  onBrowser(event, fn) { const f = (p, sid) => { if (!sid) fn(p); }; this.#cdp.on(event, f); return () => this.#cdp.off(event, f); }
+  sendBrowser(method, params) { this.#alive(); return this.#cdp.send(method, params); }
+  /** Every frame id in this tab: its own frame tree and its cross-origin iframes. */
+  async frameIds() {
+    const ids = new Set(this.#oopif.keys());
+    const walk = (ft) => { ids.add(ft.frame.id); for (const c of ft.childFrames || []) walk(c); };
+    walk((await this.#send('Page.getFrameTree')).frameTree);
+    return ids;
+  }
+  /** Run a script in the page and in each cross-origin iframe; frames that refuse are skipped. */
+  everyFrame(expression) {
+    return Promise.all([this.sessionId, ...new Set(this.#oopif.values())].map((s) => this.#send('Runtime.evaluate', { expression }, 5000, s).catch(() => {})));
   }
 
   /** Emulated device metrics ({ width, height, mobile, deviceScaleFactor }) or null for the real device. Remembered,
@@ -123,12 +167,37 @@ export class Tab {
   }
 
   // ---- navigation -------------------------------------------------------------------------------------------
-  async navigate(url, timeoutMs = 30000) {
+  async navigate(url) {
     url = normalizeUrl(url);
-    const loaded = this.#once('Page.loadEventFired', timeoutMs);
+    const before = this.url, mark = this.dev.mark();
+    const ready = this.#ready();
     const r = await this.#send('Page.navigate', { url });
-    if (r.errorText && r.errorText !== 'net::ERR_ABORTED') throw new Err('navigation_failed', `${url}: ${r.errorText}`);
-    return this.#settle(loaded);
+    if (r.errorText === 'net::ERR_BLOCKED_BY_CLIENT') { ready.cancel(); throw new Err('navigation_blocked', `${url} was blocked inside the browser before it loaded (net::ERR_BLOCKED_BY_CLIENT). ${this.#who('blocking')} The tab is still on ${before}.`); }
+    if (r.errorText && r.errorText !== 'net::ERR_ABORTED') { ready.cancel(); throw new Err('navigation_failed', `${url}: ${r.errorText}`); }
+    // Aborted: the response never became a page. Chrome turned it into a download, or something outside the page
+    // (a download manager's extension, an ad blocker) took it. No load event will come, so this is not waited out.
+    if (r.errorText) { ready.cancel(); await this.#notShown(url, before, mark); }
+    return this.#settle(ready);
+  }
+  /** Explain a navigation that ended without a page, from what the tab saw: a download, or a stopped response. */
+  async #notShown(url, before, mark) {
+    await sleep(700);   // Chrome announces a download a moment after it aborts the navigation
+    await this.refreshInfo();
+    if (this.url !== before && this.url !== 'about:blank') return;   // something else committed after all
+    const dl = this.dev.downloadSince(mark);
+    const file = this.dev.responseFor(url, mark);
+    if (file?.status === 204 || file?.status === 205) throw new Err('not_shown', `${url} answered ${file.status} (no content), so there is no page to show. The tab is still on ${before}.`);
+    const what = file?.mime ? `${url} is a file (${file.mime}${file.size ? `, ${Math.ceil(file.size / 1024)} kB` : ''}), not a page` : `${url} did not become a page`;
+    const where = `The tab is still on ${before}. To save the file, call download with url "${url}" and a path.`;
+    if (dl?.guid) throw new Err('not_shown', `${what}: Chrome started downloading it instead of showing it. ${where}`);
+    throw new Err('not_shown', `${what}: its load was stopped before the tab showed it, and Chrome started no download, so something outside the page took it. ${this.#who('downloads')} ${where}`);
+  }
+  /** Which extensions in this profile could have done it, as a definite list (or that there are none). */
+  #who(kind) {
+    const names = this.extensions?.[kind];
+    if (!names) return '';
+    const can = kind === 'downloads' ? 'take downloads' : 'block requests';
+    return names.length ? `Extensions in this browser profile that can ${can}: ${names.join(', ')}.` : `No extension in this browser profile can ${can}.`;
   }
   async history(delta) {
     const h = await this.#send('Page.getNavigationHistory');
@@ -141,15 +210,46 @@ export class Tab {
     return this.#settle(Promise.race([loaded, sleep(1500).then(() => true)]));
   }
   async reload() {
-    const loaded = this.#once('Page.loadEventFired', 30000);
+    const ready = this.#ready();
     await this.#send('Page.reload');
-    return this.#settle(loaded);
+    return this.#settle(ready);
   }
-  async #settle(loaded) {
-    const done = await loaded;
+  async #settle(ready) {
+    const done = await ready;
     this.#resetRefs();
     await this.refreshInfo();
-    return `${this.title || '(untitled)'}\n${this.url}${done ? '' : '\n(page is still loading; use wait before reading it)'}`;
+    return `${this.title || '(untitled)'}\n${this.url}${done ? '' : `\n(still loading after ${Math.round(this.loadWaitMs / 1000)}s; wait for the text or selector you need before reading it)`}`;
+  }
+
+  /** Resolves when the page is ready: its load event, or, for apps that never finish loading (mail, Drive, long
+   *  polling), once the document is parsed and the network has been quiet for 500 ms. false after loadWaitMs. Before
+   *  this, every navigation to such an app waited the full 30 s. cancel() stops waiting. */
+  #ready(capMs = this.loadWaitMs) {
+    let finish;
+    const p = new Promise((resolve) => {
+      let parsed = false, quiet = null;
+      const offs = [];
+      const listen = (event, fn) => { const f = (params, sid) => { if (sid === this.sessionId) fn(params); }; this.#cdp.on(event, f); offs.push(() => this.#cdp.off(event, f)); };
+      const cap = setTimeout(() => finish(false), capMs);
+      finish = (v) => { clearTimeout(cap); clearTimeout(quiet); for (const off of offs) off(); resolve(v); };
+      const settle = () => { if (!parsed) return; clearTimeout(quiet); quiet = setTimeout(() => finish(true), 500); };
+      listen('Page.loadEventFired', () => finish(true));
+      listen('Page.domContentEventFired', () => { parsed = true; settle(); });
+      for (const e of ['Network.requestWillBeSent', 'Network.loadingFinished', 'Network.loadingFailed']) listen(e, settle);
+    });
+    p.cancel = () => finish(true);
+    return p;
+  }
+
+  /** Wait until the page has stopped changing for quietMs (at most maxMs): an opening menu, arriving results. */
+  async #quiet(quietMs = 300, maxMs = 2000) {
+    await this.#send('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `new Promise((done) => {
+      let t; const o = new MutationObserver(() => { clearTimeout(t); t = setTimeout(fin, ${quietMs}); });
+      const cap = setTimeout(fin, ${maxMs});
+      function fin() { o.disconnect(); clearTimeout(cap); clearTimeout(t); done(true); }
+      o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      t = setTimeout(fin, ${quietMs});
+    })` }, maxMs + 5000).catch(() => {});
   }
   async refreshInfo() {
     if (this.dialog) return;
@@ -163,14 +263,22 @@ export class Tab {
     const lines = [];
     this.#refLines = selectors ? [] : null;
     // within: a CSS selector to read only that region of the page instead of the whole document (far fewer tokens).
-    let rootBackendId = null, region = null, matches = [];
+    // changes: let what an action set off (a menu opening, results arriving) finish before reading.
+    if (changes) await this.#quiet();
+    let rootBackendId = null, region = null, meta = null;
     if (within) {
-      region = (await this.#resolve(within)).objectId;
+      // The first match is often not the one meant (Drive keeps 9 menus, only the open one has content), so the
+      // region read is the first match that is visible and has text, and the reader is told which one that was.
+      if (/^e\d+$/.test(within)) region = (await this.#resolve(within)).objectId;
+      else {
+        const r = await this.#send('Runtime.evaluate', { expression: `(() => { ${IN_PAGE}\n const all = findAll(${JSON.stringify(within)});
+          return all.find((el) => shown(el) && (el.innerText || '').trim()) || all.find(shown) || all[0] || null; })()` });
+        if (r.exceptionDetails) throw new Err('bad_selector', `Invalid selector: ${within}`);
+        if (!r.result.objectId) throw new Err('not_found', `No element matches ${within}`);
+        region = r.result.objectId;
+        meta = await this.#inPage(region, 'const all = findAll(args[0]); return { n: all.length, at: all.indexOf(this) + 1, sel: cssPath(this) };', [within]);
+      }
       rootBackendId = (await this.#send('DOM.describeNode', { objectId: region })).node.backendNodeId;
-      // querySelector takes the first match, which on many sites (YouTube has several #contents) is not the one
-      // meant. Every match is measured so the reader is told, never left to read an empty region as an empty page.
-      matches = await this.#inPage(region, `return [...document.querySelectorAll(args[0])].slice(0, 50).map((el) =>
-        ({ chars: (el.innerText || '').replace(/\\s+/g, ' ').trim().length, sel: cssPath(el) }));`, [within]) || [];
     }
     // Only frames inside the region belong to it; the rest of the page's iframes are not part of what was asked for.
     const inRegion = async (frameId) => {
@@ -226,13 +334,9 @@ export class Tab {
     let scope = '';
     if (within) {
       scope = `(within ${within})\n`;
-      if (matches.length > 1) {
-        const best = matches.reduce((a, m) => (m.chars > a.chars ? m : a), matches[0]);
-        scope += `Note: ${matches.length}${matches.length === 50 ? '+' : ''} elements match ${JSON.stringify(within)}; this is the first (${matches[0].chars} chars of text).`
-          + (best !== matches[0] ? ` The one with the most text is ${JSON.stringify(best.sel)} (${best.chars} chars): pass that as within to read it.` : '') + '\n';
-      }
+      if (meta?.n > 1) scope += `${meta.n} elements match; this is match ${meta.at}${meta.at > 1 ? ', the first that is visible and has text' : ''} (${meta.sel}).\n`;
     }
-    const empty = changes ? '(no changes)' : within ? `(this region is empty: nothing readable inside ${within}${matches.length > 1 ? ', see the note above' : ''})` : '(empty page)';
+    const empty = changes ? '(no changes)' : within ? `(this region is empty: nothing readable inside ${within})` : '(empty page)';
     return `${this.title}\n${this.url}\n${scope}${note}${body || empty}`;
   }
 
@@ -285,8 +389,9 @@ export class Tab {
   }
   #resetRefs() { this.#refs.clear(); this.#refByNode.clear(); }
 
-  async text(maxChars = 30000) {
-    const t = await this.evaluate('document.body ? document.body.innerText : ""');
+  async text({ within, maxChars = 30000 } = {}) {
+    const t = within ? String(await this.onElement(within, 'return this.innerText || this.textContent || "";'))
+      : await this.evaluate('document.body ? document.body.innerText : ""');
     return t.length > maxChars ? t.slice(0, maxChars) + `\n… truncated at ${maxChars} chars` : t;
   }
 
@@ -350,8 +455,8 @@ export class Tab {
       if (await this.#inPage(objectId, 'return this.isConnected;', [], ref.s) === false) throw stale('has been removed from the page');
       return { objectId, session: ref.s };
     }
-    const r = await this.#send('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(target)})` });
-    if (r.exceptionDetails) throw new Err('bad_selector', `Invalid CSS selector: ${target}`);
+    const r = await this.#send('Runtime.evaluate', { expression: `(() => { ${IN_PAGE}\n return pick(${JSON.stringify(target)}); })()` });
+    if (r.exceptionDetails) throw new Err('bad_selector', `Invalid selector: ${target}. Use a snapshot ref, CSS, text=…, tag:has-text("…") or "… >> nth=N".`);
     if (!r.result.objectId) throw new Err('not_found', `No element matches ${target}`);
     return { objectId: r.result.objectId, session: this.sessionId };
   }
@@ -384,6 +489,8 @@ export class Tab {
     let effective = via;
     if (via === 'mouse' && oopif) effective = 'js';
     else if (!['mouse', 'js', 'keyboard'].includes(via)) throw new Err('bad_args', 'via must be "mouse", "js" or "keyboard".');
+    // Whether the click did anything is checked, so "clicked" never stands for a click the page ignored.
+    const watch = oopif ? null : await this.#watchEffect(objectId);
     return this.#act(`clicked ${target}${effective === 'mouse' ? '' : ` via ${effective}`}${oopif && via === 'mouse' ? ' (cross-origin iframe)' : ''}`, async (sent) => {
       if (effective === 'mouse') {
         const { x, y } = await this.#point(objectId, true);
@@ -402,31 +509,69 @@ export class Tab {
         sent();
         await this.#key('Enter');
       }
-    });
+    }, watch && { check: (msg) => watch.verdict(msg, target), stop: watch.stop });
+  }
+
+  /** Start watching for any effect of an action on `objectId`: a change to the page, a navigation, a new window, a
+   *  request, a dialog. Form fields are not watched: focusing or ticking one changes no markup. */
+  async #watchEffect(objectId) {
+    const K = '__tabharborEffect';
+    const skip = await this.#inPage(objectId, `if (this.closest('input, select, textarea, label, option, [contenteditable]')) return true;
+      window['${K}']?.o.disconnect();
+      const w = window['${K}'] = { n: 0, url: location.href, o: new MutationObserver((l) => { w.n += l.length; }) };
+      w.o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      return false;`).catch(() => true);
+    if (skip !== false) return null;
+    const req = this.dev.mark().req;
+    let opened = false;
+    const onOpen = (p, sid) => { if (sid === this.sessionId) opened = true; };
+    this.#cdp.on('Page.windowOpen', onOpen);
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return; stopped = true;
+      this.#cdp.off('Page.windowOpen', onOpen);
+      if (!this.gone) this.#send('Runtime.evaluate', { expression: `window['${K}']?.o.disconnect(); delete window['${K}'];` }, 3000).catch(() => {});
+    };
+    return {
+      stop,
+      verdict: async (msg, target) => {
+        try {
+          for (const end = Date.now() + 1000; ;) {
+            if (this.gone || this.dialog || opened || this.dev.requestsSince(req)) return msg;
+            const n = await this.#send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = window['${K}']; return !w ? 1 : w.n + (location.href !== w.url ? 1 : 0); })()` }, 3000)
+              .then((r) => r.result?.value, () => 1);
+            if (n) return msg;
+            if (Date.now() > end) return `${msg}\nNo effect within 1 s: the page did not change, navigate, open a window or send a request. If it was still loading, wait for it and click again; otherwise click with via:"keyboard" or via:"js", or inspect ${target} to see what handles it.`;
+            await sleep(100);
+          }
+        } finally { stop(); }
+      },
+    };
   }
 
   /** Perform an input action, then wait for what it set off. `act(sent)` calls sent() once the input has reached the
    *  page. If the tab closes after that (a sign-in popup closing itself on click), the action happened: it is reported
    *  as done, never as an error an agent might answer by doing it again. */
-  async #act(msg, act) {
+  async #act(msg, act, verdict = null) {
     const load = this.#once('Page.frameStartedLoading', 250);
     let sent = false;
     try {
       await act(() => { sent = this.acted = true; });
-      await this.#afterAction(load);
-      return await this.#after(msg);
+      const loading = await this.#afterAction(load);
+      return await this.#after(verdict && !loading ? await verdict.check(msg) : msg);
     } catch (e) {
       if (sent && (e.code === 'tab_gone' || this.gone)) return `${msg}\nThe tab then closed; for a popup such as a sign-in window that is expected. Continue in your other tab (tab_select).`;
       throw e;
-    }
+    } finally { verdict?.stop(); }
   }
   /** If the action started a page load, wait for it, so the next command does not read a half-loaded page.
    *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too. */
   async #afterAction(started) {
-    const loaded = this.#once('Page.loadEventFired', 8000);
+    const ready = this.#ready(8000);
     let loading = await started;
     if (!loading && !this.dialog) loading = await this.#send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, 2000).then((r) => r.result?.value !== 'complete', () => true);
-    if (loading) { this.#resetRefs(); await loaded; }
+    if (loading) { this.#resetRefs(); await ready; } else ready.cancel();
+    return loading;
   }
   async hover(target) { const { objectId } = await this.#resolve(target); const { x, y } = await this.#point(objectId); await this.#mouse('mouseMoved', x, y); return `hovering ${target}`; }
 
@@ -537,7 +682,13 @@ export class Tab {
     return `filled ${target}`;
   }
 
-  async type(text) {
+  async type(text, target) {
+    if (target) {
+      const { objectId, session } = await this.#resolve(target);
+      if (await this.#inPage(objectId, 'this.focus(); return document.activeElement === this || this.contains(document.activeElement);', [], session) === false) {
+        throw new Err('not_focusable', `${target} cannot take keyboard focus, so nothing can be typed into it. Use fill for a field, or click it first.`);
+      }
+    }
     this.secretInput = await this.evaluate('document.activeElement?.type === "password"').catch(() => false);
     await this.#send('Input.insertText', { text });
     return `typed ${text.length} chars`;
@@ -576,11 +727,21 @@ export class Tab {
     return `attached ${files.length} file(s) to ${target}`;
   }
 
-  async wait({ ms, text, selector, gone, timeoutMs = 15000 } = {}) {
+  async wait({ ms, text, selector, url, gone, timeoutMs = 15000 } = {}) {
     if (ms !== undefined) { await sleep(Math.min(Number(ms) || 0, 60000)); return `waited ${ms}ms`; }
-    const cond = selector ? `!!document.querySelector(${JSON.stringify(selector)})`
-      : text ? `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})` : null;
-    if (!cond) throw new Err('bad_args', 'wait needs one of: ms, text, selector');
+    const cond = selector ? `(() => { ${IN_PAGE}\n return findAll(${JSON.stringify(selector)}).length > 0; })()`
+      : text ? `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})`
+        : url ? `location.href.includes(${JSON.stringify(url)})` : null;
+    if (!cond) throw new Err('bad_args', 'wait needs one of: ms, text, selector, url');
+    if (url) {   // the address is known without asking the page, which may be mid-navigation
+      for (const deadline = Date.now() + timeoutMs; ;) {
+        this.#alive();
+        await this.refreshInfo();
+        if (this.url.includes(url) === !gone) return `url ${gone ? 'no longer contains' : 'contains'} ${JSON.stringify(url)}: ${this.url}`;
+        if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms for the address to ${gone ? 'stop containing' : 'contain'} ${JSON.stringify(url)}; it is ${this.url}`);
+        await sleep(200);
+      }
+    }
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       this.#alive();
@@ -593,8 +754,8 @@ export class Tab {
 
   /** What the page did contain when a wait timed out, so a stale selector reads as a stale selector, not a tool fault. */
   async #waitDiagnosis(selector, text) {
-    const d = await this.evaluate(`(() => {
-      const count = (s) => { try { return document.querySelectorAll(s).length; } catch { return -1; } };
+    const d = await this.evaluate(`(() => { ${IN_PAGE}
+      const count = (s) => { try { return findAll(s).length; } catch { return -1; } };
       const r = { title: document.title, url: location.href, state: document.readyState, iframes: count('iframe'), elements: count('*') };
       const sel = ${JSON.stringify(selector || null)}, text = ${JSON.stringify(text || null)};
       if (sel) {
