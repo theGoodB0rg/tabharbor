@@ -10,8 +10,32 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Err } from './errors.js';
 import { checkScope, checkUrl, headerFor, outputPath, rateWait } from './policy.js';
+import { HOME } from './config.js';
 
 const MAX_HOPS = 10;
+// URLs that name a file. Opened in the browser, they are what download managers (IDM's extension) watch for and take,
+// with a dialog on the user's screen, whatever Tabharbor does inside the tab. So they are not opened in the browser:
+// the daemon fetches them with the tab's login, where no browser extension can see the request.
+const FILE_URL = /\.(pdf|zip|rar|7z|gz|tgz|bz2|xz|tar|exe|msi|msix|dmg|pkg|deb|rpm|apk|iso|img|bin|mp4|m4v|mkv|mov|avi|wmv|webm|flv|mp3|m4a|aac|wav|flac|ogg|wma|docx?|xlsx?|pptx?|odt|ods|odp|rtf|csv|epub|psd|torrent)$/i;
+
+/** Where files of a task go when the agent did not say: ~/.tabharbor/downloads/<task>. */
+export function taskDir(lease) {
+  const dir = path.join(HOME, 'downloads', String(lease?.task || 'task').replace(/[^\w.-]+/g, '_').slice(0, 60));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** If `url` names a file, fetch it outside the browser into the task's folder and say so; null if it is not a file
+ *  URL, or turned out to be a page (which the caller then opens in the tab as usual). */
+export async function saveIfFile(tab, url, cfg, lease) {
+  let u; try { u = new URL(url, /^https?:/.test(tab.url) ? tab.url : undefined); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol) || !FILE_URL.test(u.pathname)) return null;
+  const dir = taskDir(lease);
+  // An error answer (404, a sign-in redirect loop) is opened in the tab like any page, so the agent sees it.
+  const saved = await save(tab, u.href, { dest: dir, out: dir + path.sep, cfg, lease, onlyFile: true })
+    .catch((e) => { if (e.code === 'download_failed') return null; throw e; });
+  return saved && `${u.href} is a file, not a page. Tabharbor fetched it directly with the tab's login, not through the browser (so no download manager took it), and ${saved}. The tab is still on ${tab.url}.`;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function download(tab, { path: out, url, target, timeoutMs = 15000 } = {}, cfg = {}, lease = null) {
@@ -27,9 +51,11 @@ export async function download(tab, { path: out, url, target, timeoutMs = 15000 
 }
 
 /** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name). */
-async function save(tab, url, { dest, out, cfg, lease }) {
+async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
   url = new URL(url, tab.url).href;
   const res = await fetchWithSession(tab, url, cfg, lease);
+  // Asked for a file but given a page (a sign-in wall, an error page): the caller opens it in the tab instead.
+  if (onlyFile && /html|xhtml/i.test(res.headers.get('content-type') || '')) { await res.body?.cancel().catch(() => {}); return null; }
   const max = cfg.maxDownloadMB * 1048576;
   if (Number(res.headers.get('content-length')) > max) throw new Err('too_large', `The file is ${mb(res.headers.get('content-length'))}, over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB).`);
   const file = isFolder(dest, out) ? freeName(dest, fileName(res.headers.get('content-disposition'), url)) : dest;

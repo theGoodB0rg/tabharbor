@@ -15,8 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { headerFor } from './policy.js';
-import { HOME } from './config.js';
-import { fileName, freeName, mb } from './download.js';
+import { fileName, freeName, mb, taskDir } from './download.js';
 
 // What a tab shows as a page. Anything else arriving as the page is a file.
 const SHOWN = /^(text\/|application\/(xhtml\+xml|xml|json|javascript|ld\+json|rss\+xml|atom\+xml)$|image\/|multipart\/)/;
@@ -64,9 +63,7 @@ export class Interceptor {
     let stream;
     try { ({ stream } = await send('Fetch.takeResponseBodyAsStream', { requestId })); }
     catch { return send('Fetch.continueRequest', { requestId }).catch(() => {}); }   // not readable here: the browser has it
-    const dir = path.join(HOME, 'downloads', this.lease.task.replace(/[^\w.-]+/g, '_').slice(0, 60) || 'task');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = freeName(dir, fileName(header('content-disposition'), req.url));
+    const file = freeName(taskDir(this.lease), withExtension(fileName(header('content-disposition'), req.url), header('content-type')));
     const max = tab.maxDownloadBytes || Infinity;
     let bytes = 0, error = null;
     const fd = fs.openSync(`${file}.part`, 'w', 0o600);
@@ -88,6 +85,15 @@ export class Interceptor {
     else tab.onNote?.(info.file ? `${info.url} was a file, not a page: Tabharbor saved it to ${info.file} (${mb(bytes)}, ${info.mime}); the browser never received it.`
       : `${info.url} was a file, not a page, and was not saved: ${error}.`);
   }
+}
+
+/** "getdoc" served as a PDF is saved as getdoc.pdf, so it opens with the right program. */
+const EXT = { 'application/pdf': '.pdf', 'application/zip': '.zip', 'application/x-zip-compressed': '.zip', 'application/octet-stream': '',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/msword': '.doc', 'application/vnd.ms-excel': '.xls', 'video/mp4': '.mp4', 'audio/mpeg': '.mp3' };
+function withExtension(name, type) {
+  if (path.extname(name)) return name;
+  return name + (EXT[type.split(';')[0].trim().toLowerCase()] || '');
 }
 
 /** A successful response to the page that a tab would not show as a page: an attachment, or a type such as PDF or ZIP. */

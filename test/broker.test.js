@@ -798,13 +798,21 @@ test('a page that never finishes loading is usable at once; a file that is not s
   const opened = await call(1, 'tab_open', { lease: l, url: `${site.url}/slowload` });
   assert.ok(Date.now() - t0 < 6000, `tab_open took ${Date.now() - t0} ms`);
   assert.match(opened, /slow/);
-  // A file is taken by Tabharbor before the browser gets it: no download manager, no copy in Downloads.
+  // A URL that names a file is fetched outside the browser, where no download manager sees it; the tab stays put.
   const pdf = await call(1, 'navigate', { lease: l, url: `${site.url}/doc.pdf` });
-  assert.match(pdf, /is a file \(application\/pdf, 1 kB\), not a page\. Tabharbor saved it to (.+doc\.pdf);/);
-  assert.equal(fs.readFileSync(pdf.match(/saved it to (.+doc\.pdf);/)[1], 'utf8'), '%PDF-1.4 statement');
+  assert.match(pdf, /is a file, not a page\. Tabharbor fetched it directly .+ and saved (.+doc\.pdf) \(1 kB, application\/pdf\)/);
+  assert.equal(fs.readFileSync(pdf.match(/and saved (.+doc\.pdf) \(/)[1], 'utf8'), '%PDF-1.4 statement');
   assert.match(pdf, /still on .*slowload/);
-  // A plain click on an attachment link: saved the same way, and the task is told with its next call.
+  assert.match(await call(1, 'navigate', { lease: l, url: `${site.url}/missing.pdf` }), /missing\.pdf$/m, 'an error answer is shown as a page');
+  // A file the URL does not reveal is taken by the tab's interceptor before the browser gets it, and named by its type.
+  const pdf2 = await call(1, 'navigate', { lease: l, url: `${site.url}/getdoc` });
+  assert.match(pdf2, /is a file \(application\/pdf, 1 kB\), not a page\. Tabharbor saved it to (.+getdoc\.pdf);/);
+  assert.equal(fs.readFileSync(pdf2.match(/saved it to (.+getdoc\.pdf);/)[1], 'utf8'), '%PDF-1.4 no extension');
+  // A link to a file is fetched rather than clicked.
   await call(1, 'navigate', { lease: l, url: `${site.url}/dl` });
+  await call(1, 'eval', { lease: l, js: `document.body.insertAdjacentHTML('beforeend', '<a id="pdflink" href="/doc.pdf">PDF</a>')` });
+  assert.match(await call(1, 'click', { lease: l, target: '#pdflink' }), /^clicked #pdflink: it links to a file\. .+fetched it directly/);
+  // A plain click on an attachment link: saved the same way, and the task is told with its next call.
   const t1 = Date.now();
   const clicked = await call(1, 'click', { lease: l, target: '#link' });
   assert.ok(Date.now() - t1 < 4000, `click took ${Date.now() - t1} ms`);

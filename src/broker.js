@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { Browser, IsolatedBrowser, reapIsolated, sweepStaleIsolated } from './browser.js';
 import { Tab } from './tab.js';
 import { Interceptor } from './intercept.js';
+import { saveIfFile } from './download.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
 import { Audit } from './audit.js';
@@ -165,7 +166,7 @@ export class Broker {
     lease.current = name;
     let text = 'about:blank';
     if (url) {
-      try { text = await tab.run(() => tab.navigate(url)); }
+      try { text = await tab.run(async () => (await saveIfFile(tab, url, this.cfg, lease)) ?? tab.navigate(url)); }
       catch (e) { if (e.code === 'not_shown' || e.code === 'navigation_blocked') e.message = `opened ${name}, but ${e.message}`; throw e; }
     }
     return { name, text };

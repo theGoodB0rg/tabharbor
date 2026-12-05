@@ -6,7 +6,7 @@ import { checkArgs, checkScope, checkUrl, outputPath, rateWait } from './policy.
 import { Audit, imageTokens } from './audit.js';
 import { toText } from './format.js';
 import * as extras from './extras.js';
-import { download } from './download.js';
+import { download, saveIfFile } from './download.js';
 import { record } from './record.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 import { explainWrite } from './writeguard.js';
@@ -49,7 +49,7 @@ export const TOOLS = [
   { name: 'activity', on: 'broker', description: 'See which other tasks are using the browser right now, what tabs they have, and what they recently did. Check this before changing shared state on a site (settings, drafts, carts) that another task may also be using.',
     params: { limit: { ...N, description: 'How many recent actions to show (default 25).' }, ...LEASE } },
 
-  { name: 'navigate', on: 'tab', args: ['url'], required: ['url'], description: 'Load a URL in your tab.', params: { url: S }, run: (t, p) => t.navigate(p.url) },
+  { name: 'navigate', on: 'tab', args: ['url'], required: ['url'], description: 'Load a URL in your tab. A file URL (.pdf, .zip…) is saved instead, and the result says where.', params: { url: S }, run: async (t, p, cfg, lease) => (await saveIfFile(t, p.url, cfg, lease)) ?? t.navigate(p.url) },
   { name: 'back', on: 'tab', description: 'Go back in history.', params: {}, run: (t) => t.history(-1) },
   { name: 'forward', on: 'tab', description: 'Go forward in history.', params: {}, run: (t) => t.history(1) },
   { name: 'reload', on: 'tab', description: 'Reload the page.', params: {}, run: (t) => t.reload() },
@@ -67,7 +67,7 @@ export const TOOLS = [
     params: {}, run: (t) => t.audit() },
   { name: 'text', on: 'tab', description: 'Visible text of the page, or of one region (within).', params: { within: { ...S, description: 'A selector: only the text of that element.' }, maxChars: N }, aliases: { selector: 'within' }, run: (t, p) => t.text(p) },
   { name: 'click', on: 'tab', args: ['target'], required: ['target'], description: 'Click an element. Fails with "obscured" if something covers it. If the page does not react, retry with via "js" or "keyboard".',
-    params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'Default mouse.' } }, run: (t, p) => t.click(p.target, p) },
+    params: { target: TARGET, double: B, via: { ...S, enum: ['mouse', 'js', 'keyboard'], description: 'Default mouse.' } }, run: async (t, p, cfg, lease) => (await clickFile(t, p.target, cfg, lease)) ?? t.click(p.target, p) },
   { name: 'fill', on: 'tab', args: ['target', 'value'], required: ['target', 'value'], allowEmpty: ['value'], description: 'Replace the content of a text field (value "" clears it), or choose an option of a <select> by value or label.', params: { target: TARGET, value: S }, run: (t, p) => t.fill(p.target, String(p.value)) },
   { name: 'type', on: 'tab', args: ['text'], required: ['text'], description: 'Type text into whatever is focused, or into target after focusing it. Unlike fill, it adds to what is there.', params: { text: S, target: TARGET }, run: (t, p) => t.type(String(p.text), p.target) },
   { name: 'press', on: 'tab', args: ['key'], required: ['key'], description: 'Press a key or combo, e.g. Enter, Tab, Escape, ArrowDown, Control+A.', params: { key: S }, run: (t, p) => t.press(p.key) },
@@ -152,6 +152,13 @@ function timedOut(e, name, tab) {
     return new Err('outcome_unknown', `${name} reached the page, but Chrome did not confirm it within ${s}s (no answer to ${e.method}; the page is busy or hung). It may well have taken effect. Check the page (snapshot, or eval of the state you expect) before doing it again. If Chrome answers later, you get a note.`);
   }
   return new Err('page_busy', `The page did not answer within ${s}s (${e.method}): it is busy (a heavy re-render or a long-running script) or hung. This call changed nothing, but whatever ran just before it may still be in progress. Wait a few seconds and retry; snapshot with within or interactive:true asks less of the page.`);
+}
+
+/** A link to a file is fetched rather than clicked, for the same reason navigate does (see saveIfFile). */
+async function clickFile(tab, target, cfg, lease) {
+  const href = await tab.onElement(target, 'const a = this.closest("a[href]"); return a && !/^javascript:/i.test(a.getAttribute("href")) ? a.href : null;');
+  const saved = href && await saveIfFile(tab, href, cfg, lease);
+  return saved && `clicked ${target}: it links to a file. ${saved}`;
 }
 
 /** A problem report should never be lost to a wrong field name: any other text given (description, problem…) is

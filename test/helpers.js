@@ -76,6 +76,7 @@ export function startSite() {
       // /file is an attachment that reports which cookies reached it; /hop redirects to wherever ?to= says.
       if (u.pathname === '/file') { res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="report.txt"' }); return res.end(`file body; cookie=${req.headers.cookie || ''}`); }
       if (u.pathname === '/hang') return;   // never answered
+      if (u.pathname === '/getdoc') { res.writeHead(200, { 'content-type': 'application/pdf' }); return res.end('%PDF-1.4 no extension'); }
       if (u.pathname === '/doc.pdf') { res.writeHead(200, { 'content-type': 'application/pdf' }); return res.end('%PDF-1.4 statement'); }
       if (u.pathname === '/hop') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); }
       const page = PAGES[u.pathname];
