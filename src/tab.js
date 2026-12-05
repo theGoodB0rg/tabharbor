@@ -186,7 +186,12 @@ export class Tab {
     if (this.url !== before && this.url !== 'about:blank') return;   // something else committed after all
     const dl = this.dev.downloadSince(mark);
     const file = this.dev.responseFor(url, mark);
-    if (file?.status === 204 || file?.status === 205) throw new Err('not_shown', `${url} answered ${file.status} (no content), so there is no page to show. The tab is still on ${before}.`);
+    // A download manager in the browser (IDM) takes a file by answering the tab with an empty 204 in the server's place,
+    // so a 204 is not put down to the server. It is not fetched again to tell: the URL may be an action, not a file.
+    if (file?.status === 204 || file?.status === 205) {
+      const takers = this.extensions?.downloads?.length ? ` A download manager in this browser answers that way when it takes a file (extensions here that can take downloads: ${this.extensions.downloads.join(', ')}).` : '';
+      throw new Err('not_shown', `${url} came back to the tab as ${file.status} (no content), so the tab did not change; it is still on ${before}.${takers} If ${url} is a file, call download with that url: download fetches it directly, not through the browser.`);
+    }
     const what = file?.mime ? `${url} is a file (${file.mime}${file.size ? `, ${Math.ceil(file.size / 1024)} kB` : ''}), not a page` : `${url} did not become a page`;
     const where = `The tab is still on ${before}. To save the file, call download with url "${url}" and a path.`;
     if (dl?.guid) throw new Err('not_shown', `${what}: Chrome started downloading it instead of showing it. ${where}`);
