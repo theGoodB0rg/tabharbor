@@ -7,6 +7,31 @@ const MAX_BYTES = 20_000_000;   // then the file is rotated to <name>.1 (one gen
 const clip = (v, n = 4000) => (typeof v === 'string' && v.length > n ? v.slice(0, n) + `… (+${v.length - n} chars)` : v);
 const LEGACY_IMAGE_TOKENS = 1600;   // rows written before image tokens were estimated counted base64 text; cap them
 
+// What is typed is logged in full, so the work can be read back, except into a field that holds a secret: a password,
+// a one-time code, a card number or its security code, a PIN, an API key. A field is judged by its type, name, id,
+// label, placeholder and autocomplete in the page (tab.js), or, when the call never reached a field, by its target.
+export const SECRET_FIELD = /pass(word|wd|code|phrase)|pwd|secret|token|otp|one-?time|\bpin\b|cvv|cvc|\bcsc\b|security.?code|card.?num|cc-(number|csc|exp)|ssn|api.?key/i;
+// Credentials that turn up inside other arguments: eval code, request headers and bodies, URLs.
+const CREDENTIALS = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '(masked private key)'],
+  [/\b(Bearer|Basic)\s+[\w.~+/=-]{8,}/g, '$1 (masked)'],
+  [/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g, '(masked JWT)'],
+  // name = "value" / name: 'value' (code, JSON, env files): the quoted value is a literal, so it is masked.
+  [/((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key)\w*\\?["']?\s*[:=]\s*\\?(["']))(?!\(masked|[)\s,;])[^"'\\\n]{4,}(\\?\2)/gi, '$1(masked)$3'],
+  // name=value unquoted (URL queries, KEY=value): masked only when the value looks like a token, not code.
+  [/((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key)\w*=)(?!\(masked)[\w%~+/-]{8,}(?![\w.(\[])/gi, '$1(masked)'],
+];
+const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|x-auth-token)$/i;
+const MASKED = /^\((password|secret) field, \d+ chars\)$/;
+export const scrub = (s) => CREDENTIALS.reduce((t, [re, to]) => t.replace(re, to), s);
+/** A value as it may be stored: credentials masked at any depth, long strings clipped. */
+function clean(v, n, key = '') {
+  if (typeof v === 'string') return SECRET_HEADER.test(key) ? '(masked)' : clip(scrub(v), n);
+  if (Array.isArray(v)) return v.map((x) => clean(x, n));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clean(x, n, k)]));
+  return v;
+}
+
 /** What an image costs a model to read, not the length of its base64: Claude's published rule (the image is scaled to
  *  fit 1568 px on its long edge and ~1.15 megapixels, then ~750 pixels per token). Other models differ, but by far
  *  less than base64 length/4 does. Reads the size from the PNG header. */
@@ -17,6 +42,7 @@ export function imageTokens(base64png) {
   const s = Math.min(1, 1568 / Math.max(w, h), Math.sqrt(1_150_000 / (w * h)));
   return Math.ceil((w * s) * (h * s) / 750);
 }
+const TYPED = new Set(['fill', 'type']);
 const tokensOf = (r) => (r.img && r.imgTokens === undefined ? Math.min(r.outTokens || 0, LEGACY_IMAGE_TOKENS) : r.outTokens || 0);
 
 export class Audit {
@@ -31,16 +57,41 @@ export class Audit {
   }
 
   /** An error message as it will be stored: enough to diagnose afterwards, never unbounded. */
-  static message(e) { return e?.message ? clip(String(e.message), 500) : undefined; }
+  static message(e) { return e?.message ? clip(scrub(String(e.message)), 500) : undefined; }
 
-  /** Arguments as they will be stored: no lease id (it is a credential), long values clipped, password text masked. */
-  static args(params, secret) {
+  /** Arguments as they will be stored: no lease id (it is a credential), credentials masked, long values clipped, and
+   *  typed text masked unless it went into an ordinary field. field: 'secret' or 'text' as the tab found the field it
+   *  typed into, or null when no field was reached, in which case a target that names a secret field counts as one. */
+  static args(params, field = null, n = 4000) {
+    const secret = field === 'secret' || (field === null && SECRET_FIELD.test(String(params.target ?? '')));
     const out = {};
     for (const [k, v] of Object.entries(params)) {
       if (k === 'lease' || k === 'detached') continue;
-      out[k] = secret && (k === 'value' || k === 'text') ? `(password field, ${String(v).length} chars)` : clip(v);
+      const typed = (k === 'value' || k === 'text') && typeof v === 'string' && !MASKED.test(v);
+      out[k] = secret && typed ? `(secret field, ${v.length} chars)` : clean(v, n, k);
     }
     return out;
+  }
+
+  /** Apply today's masking rules to what is already logged, so a secret a past version let through does not stay on
+   *  disk. Run by the daemon before it serves anyone, so nothing is written meanwhile. Returns the rows changed. */
+  static scrubFile(file) {
+    let changed = 0;
+    for (const f of [file, file + '.1']) {
+      let text; try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+      const out = text.split('\n').map((line) => {
+        let r; try { r = JSON.parse(line); } catch { return line; }
+        if (r.args) r.args = Audit.args(r.args, TYPED.has(r.tool) ? null : 'text', Infinity);
+        if (r.msg) r.msg = scrub(r.msg);
+        const again = JSON.stringify(r);
+        if (again !== line) changed++;
+        return again;
+      });
+      if (!changed) continue;
+      fs.writeFileSync(f + '.tmp', out.join('\n'), { mode: 0o600 });
+      fs.renameSync(f + '.tmp', f);
+    }
+    return changed;
   }
 
   /** Append a problem report for later refinement: what went wrong, plus the task's last audited actions. */

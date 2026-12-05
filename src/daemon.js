@@ -5,7 +5,8 @@ import net from 'node:net';
 import { Broker } from './broker.js';
 import { dispatch } from './tools.js';
 import { toWire, Err } from './errors.js';
-import { HOME, LOG_FILE, PIPE, loadConfig } from './config.js';
+import { AUDIT_FILE, HOME, LOG_FILE, PIPE, loadConfig } from './config.js';
+import { Audit } from './audit.js';
 
 export async function runDaemon() {
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
@@ -14,6 +15,8 @@ export async function runDaemon() {
 
   const server = net.createServer();
   await listen(server);            // exits the process if another daemon already owns the pipe
+  // Before anyone is served, so nothing is written meanwhile: today's masking rules over what is already logged.
+  try { const n = Audit.scrubFile(AUDIT_FILE); if (n) log(`audit log: masked secrets in ${n} earlier row(s)`); } catch (e) { log(`audit log scrub failed: ${e.message}`); }
   const broker = new Broker(loadConfig(), log);
   log(`daemon ${process.pid} listening on ${PIPE}`);
 

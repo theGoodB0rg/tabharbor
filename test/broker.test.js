@@ -270,24 +270,32 @@ test('audit log: every call is recorded with its outcome; passwords and lease id
   const file = path.join(process.env.TABHARBOR_HOME, 'audit.log');
   const mark = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').length : 0;
   const l = await acquire(1, 'audited');
+  // Before any tab exists the fill reaches no field, so its target decides: a password field's value is not logged.
+  await assert.rejects(call(1, 'fill', { lease: l, target: 'input[type=password]', value: 'no-tab-secret' }), rejectsWith('no_tab'));
   await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
   await call(1, 'snapshot', { lease: l, interactive: true });                       // read-only work is logged too
   await call(1, 'fill', { lease: l, target: '#name', value: 'Ada Lovelace' });
   await call(1, 'fill', { lease: l, target: '#pw', value: 'correct-horse-battery' });
   await call(1, 'eval', { lease: l, js: 'document.getElementById("pw").focus()' });
   await call(1, 'type', { lease: l, text: 'typed-secret' });
+  // A field named for a one-time code is a secret field too; a credential written into eval code is masked.
+  await call(1, 'eval', { lease: l, js: `document.body.insertAdjacentHTML('beforeend', '<input id="code" name="otp">'); 1` });
+  await call(1, 'fill', { lease: l, target: '#code', value: '493817' });
+  await call(1, 'eval', { lease: l, js: `({ user: 'ada', password: 'eval-secret-1' }).user` });
   await assert.rejects(call(1, 'click', { lease: l, target: '#nope' }), rejectsWith('not_found'));
   await assert.rejects(call(1, 'navigate', { lease: l, url: 'chrome://settings' }), rejectsWith('blocked_url'));
   await call(1, 'release', { lease: l });
   const text = fs.readFileSync(file, 'utf8').slice(mark), rows = text.trim().split('\n').map((x) => JSON.parse(x));
   const tools = rows.filter((r) => r.task === 'audited').map((r) => r.event || `${r.tool}:${r.ok ? 'ok' : r.error}`);
-  assert.deepEqual(tools, ['lease acquired', 'acquire:ok', 'tab_open:ok', 'snapshot:ok', 'fill:ok', 'fill:ok', 'eval:ok', 'type:ok', 'click:not_found', 'navigate:blocked_url', 'lease ended', 'release:ok']);
+  assert.deepEqual(tools, ['lease acquired', 'acquire:ok', 'fill:no_tab', 'tab_open:ok', 'snapshot:ok', 'fill:ok', 'fill:ok', 'eval:ok', 'type:ok', 'eval:ok', 'fill:ok', 'eval:ok', 'click:not_found', 'navigate:blocked_url', 'lease ended', 'release:ok']);
   assert.match(text, /"value":"Ada Lovelace"/, 'ordinary input is recorded in full');
-  assert.match(text, /"value":"\(password field, 21 chars\)"/); assert.match(text, /"text":"\(password field, 12 chars\)"/);
-  assert.doesNotMatch(text, /correct-horse|typed-secret/, 'password text never reaches the log');
+  assert.match(text, /"value":"\(secret field, 21 chars\)"/); assert.match(text, /"text":"\(secret field, 12 chars\)"/);
+  assert.match(text, /"value":"\(secret field, 13 chars\)"/); assert.match(text, /"value":"\(secret field, 6 chars\)"/);
+  assert.match(text, /password: '\(masked\)'/);
+  assert.doesNotMatch(text, /correct-horse|typed-secret|no-tab-secret|493817|eval-secret-1/, 'secrets never reach the log');
   assert.doesNotMatch(text, new RegExp(l), 'full lease ids are credentials and are not logged');
   assert.ok(rows.every((r) => r.at && (r.event || typeof r.ms === 'number')));
-  const fillRow = rows.find((r) => r.tool === 'fill');
+  const fillRow = rows.find((r) => r.tool === 'fill' && r.ok);
   assert.equal(fillRow.tab, 't1'); assert.match(fillRow.url, /\/form$/);
 });
 
@@ -901,4 +909,23 @@ test('a task confined to a scope may still blank its tab or open a local file', 
   assert.match(await call(1, 'eval', { lease: l, js: '1 + 1' }), /2/);
   await assert.rejects(call(1, 'navigate', { lease: l, url: 'https://example.com/' }), rejectsWith('out_of_scope'));
   await call(1, 'release', { lease: l });
+});
+
+test('audit log: secrets an earlier version logged are masked when the daemon starts; ordinary text is kept', async () => {
+  const { Audit } = await import('../src/audit.js');
+  const file = path.join(TMP, 'old-audit.log');
+  const rows = [
+    { at: 'x', task: 't', tool: 'fill', args: { target: 'input[type=password]', value: 'old-secret-pw' }, ok: false, error: 'no_tab' },
+    { at: 'x', task: 't', tool: 'fill', args: { target: '#name', value: 'Ada Lovelace' }, ok: true },
+    { at: 'x', task: 't', tool: 'eval', args: { js: "fetch('/a', { headers: { Authorization: 'Bearer abcdefghijkl123' } })" }, ok: true },
+    { at: 'x', task: 't', tool: 'fill', args: { target: '#pw', value: '(password field, 9 chars)' }, ok: true },
+  ];
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  assert.equal(Audit.scrubFile(file), 2);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /old-secret-pw|abcdefghijkl123/);
+  assert.match(text, /"value":"\(secret field, 13 chars\)"/);
+  assert.match(text, /"value":"Ada Lovelace"/);
+  assert.match(text, /"value":"\(password field, 9 chars\)"/, 'a value masked by an earlier version is left as it was');
+  assert.equal(Audit.scrubFile(file), 0, 'a second pass changes nothing');
 });

@@ -4,6 +4,7 @@ import { Err } from './errors.js';
 import { DevTools } from './devtools.js';
 import { normalizeUrl } from './policy.js';
 import { showSaved, viewable } from './download.js';
+import { SECRET_FIELD } from './audit.js';
 
 const INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'slider',
   'spinbutton', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'listbox', 'treeitem', 'textarea']);
@@ -17,6 +18,9 @@ const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** A wait condition in words ("selector #x", "text \"Saved\"", "url /done"), or null if none was given. */
 export const condition = ({ selector, text, url }) => (selector ? `selector ${selector}` : text ? `text ${JSON.stringify(text)}` : url ? `url ${JSON.stringify(url)}` : null);
+// In the page: does this field hold a secret (a password, a one-time code, a card number…)? Decides whether what is
+// typed into it may be logged (audit.js).
+const SECRET_JS = `(el) => !!el && (el.type === 'password' || new RegExp(${JSON.stringify(SECRET_FIELD.source)}, 'i').test([el.name, el.id, el.autocomplete, el.getAttribute?.('aria-label'), el.placeholder].join(' ')))`;
 // Commands that act on the page. Once one is sent, a timeout no longer means "nothing happened".
 const EFFECT = /^(Input\.|DOM\.setFileInputFiles|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog))/;
 
@@ -84,6 +88,7 @@ export class Tab {
   onNote = null;    // (text) => void: passes a message to this tab's lease, shown with its next call
   dialog = null;    // a JS dialog waiting for an answer
   isolated = false;     // in Tabharbor's own throwaway browser, not the user's
+  inputKind = null;     // the field the current call typed into: 'secret', 'text', or null if it reached none (audit.js)
   fileWaiter = null;    // (file) => void: whoever is waiting for a file the interceptor takes (navigate, download)
   maxDownloadBytes = Infinity;
   loadWaitMs = 10000;   // the longest navigate waits for a page (config loadWaitSeconds); set by the broker
@@ -676,6 +681,7 @@ export class Tab {
     const kind = (await this.#send('Runtime.callFunctionOn', {
       objectId, returnByValue: true, arguments: [{ value }],
       functionDeclaration: `function (v) {
+        const secret = (${SECRET_JS})(this);
         this.scrollIntoView({ block: 'center' });
         if (this.tagName === 'SELECT') {
           const o = [...this.options].find((o) => o.value === v || o.label === v || o.text.trim() === v);
@@ -685,16 +691,15 @@ export class Tab {
           return 'select';
         }
         this.focus();
-        if (this.type === 'password') return (typeof this.select === 'function' && this.select(), 'secret');
         if (typeof this.select === 'function') this.select();
         else if (this.isContentEditable) document.getSelection().selectAllChildren(this);
         else return 'not_editable';
-        return 'text';
+        return secret ? 'secret' : 'text';
       }`,
     }, undefined, session)).result.value;
     if (kind === 'no_option') throw new Err('not_found', `No option "${value}" in ${target}`);
     if (kind === 'not_editable') throw new Err('not_editable', `${target} is not a text field, select, or editable element.`);
-    if (kind === 'secret') this.secretInput = true;
+    this.inputKind = kind === 'secret' ? 'secret' : 'text';
     if (kind === 'text' || kind === 'secret') {
       // Input events dispatch into the main frame, so a field inside a cross-origin iframe is set via JS instead.
       if (session !== this.sessionId) await this.#inPage(objectId, 'this.value = args[0]; this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true }));', [value], session);
@@ -711,7 +716,7 @@ export class Tab {
         throw new Err('not_focusable', `${target} cannot take keyboard focus, so nothing can be typed into it. Use fill for a field, or click it first.`);
       }
     }
-    this.secretInput = await this.evaluate('document.activeElement?.type === "password"').catch(() => false);
+    this.inputKind = await this.evaluate(`(${SECRET_JS})(document.activeElement) ? 'secret' : 'text'`).catch(() => null);
     await this.#send('Input.insertText', { text });
     return `typed ${text.length} chars`;
   }

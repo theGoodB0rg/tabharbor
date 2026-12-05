@@ -210,7 +210,7 @@ export async function dispatch(broker, connId, name, params = {}) {
     // and an image at what it costs a model to look at, not the length of its base64.
     const imgTokens = result?.image ? imageTokens(result.image) : undefined;
     broker.audit.write({ task: l?.task ?? broker.endedTask(params.lease), lease: (l?.id ?? params.lease)?.slice(0, 4), browser: l?.browser, tool: name,
-      args: Audit.args(params, seen.tab?.secretInput), tab: seen.tabName, url: seen.url, ok: !error, error, msg, ms: Date.now() - started,
+      args: Audit.args(params, seen.tab?.inputKind ?? null), tab: seen.tabName, url: seen.url, ok: !error, error, msg, ms: Date.now() - started,
       outTokens: Math.ceil((result?.text?.length || 0) / 4) + (imgTokens || 0), img: imgTokens === undefined ? undefined : 1, imgTokens });
   }
 }
@@ -250,7 +250,7 @@ async function execute(broker, connId, name, params, seen) {
     if (tool.on === 'lease') out = await tool.run(broker, lease, params);
     else {
       tab = seen.tab = broker.tab(lease, params.tab);
-      seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false; tab.acted = false;
+      seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.inputKind = null; tab.acted = false;
       // A tab handed to the user is theirs until the handoff ends: the task may look, not act.
       if (tab.handoff && name !== 'handoff' && !READ_ONLY.has(name)) throw new Err('with_user', `${seen.tabName} is with the user (handoff: "${tab.handoff.ask}"), so ${name} is refused until they finish. Call handoff to wait for them, or handoff with cancel:true to take the tab back.`);
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
