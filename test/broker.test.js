@@ -798,13 +798,24 @@ test('a page that never finishes loading is usable at once; a file that is not s
   const opened = await call(1, 'tab_open', { lease: l, url: `${site.url}/slowload` });
   assert.ok(Date.now() - t0 < 6000, `tab_open took ${Date.now() - t0} ms`);
   assert.match(opened, /slow/);
-  // Something outside the page (an outsider's interception, standing in for a download manager) stops a PDF response.
+  // A file is taken by Tabharbor before the browser gets it: no download manager, no copy in Downloads.
+  const pdf = await call(1, 'navigate', { lease: l, url: `${site.url}/doc.pdf` });
+  assert.match(pdf, /is a file \(application\/pdf, 1 kB\), not a page\. Tabharbor saved it to (.+doc\.pdf);/);
+  assert.equal(fs.readFileSync(pdf.match(/saved it to (.+doc\.pdf);/)[1], 'utf8'), '%PDF-1.4 statement');
+  assert.match(pdf, /still on .*slowload/);
+  // A plain click on an attachment link: saved the same way, and the task is told with its next call.
+  await call(1, 'navigate', { lease: l, url: `${site.url}/dl` });
+  const t1 = Date.now();
+  const clicked = await call(1, 'click', { lease: l, target: '#link' });
+  assert.ok(Date.now() - t1 < 4000, `click took ${Date.now() - t1} ms`);
+  assert.match(clicked, /\/file was a file, not a page: Tabharbor saved it to .+report\.txt/);
+  // Something outside the page (an outsider's interception, standing in for an extension) stops a page's response.
   const o = await outsider(wsOf('main'));
-  const target = (await o.pages()).find((p) => p.url.includes('/slowload'));
+  const target = (await o.pages()).find((p) => p.url.includes('/dl'));
   const { sessionId } = await o.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
-  await o.send('Fetch.enable', { patterns: [{ urlPattern: '*doc.pdf*', requestStage: 'Response' }] }, sessionId);
+  await o.send('Fetch.enable', { patterns: [{ urlPattern: '*id=stopped*', requestStage: 'Response' }] }, sessionId);
   o.onEvent = (m) => { if (m.method === 'Fetch.requestPaused') o.send('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'Aborted' }, sessionId); };
-  await assert.rejects(call(1, 'navigate', { lease: l, url: `${site.url}/doc.pdf` }), (e) => e.code === 'not_shown' && /still on .*slowload/.test(e.message) && /download with url/.test(e.message));
+  await assert.rejects(call(1, 'navigate', { lease: l, url: `${site.url}/page?id=stopped` }), (e) => e.code === 'not_shown' && /still on .*\/dl/.test(e.message) && /something outside the page took it/.test(e.message));
   o.close();
   await call(1, 'release', { lease: l });
 });

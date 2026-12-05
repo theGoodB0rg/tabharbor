@@ -81,6 +81,8 @@ export class Tab {
   onNote = null;    // (text) => void: passes a message to this tab's lease, shown with its next call
   dialog = null;    // a JS dialog waiting for an answer
   isolated = false;     // in Tabharbor's own throwaway browser, not the user's
+  fileWaiter = null;    // (file) => void: whoever is waiting for a file the interceptor takes (navigate, download)
+  maxDownloadBytes = Infinity;
   loadWaitMs = 10000;   // the longest navigate waits for a page (config loadWaitSeconds); set by the broker
   extensions = null;    // { downloads: [names], blocking: [names] }: extensions in this tab's profile that can take
                         // downloads or stop requests, so a vanished download or load can be explained; set by the broker
@@ -171,7 +173,15 @@ export class Tab {
     url = normalizeUrl(url);
     const before = this.url, mark = this.dev.mark();
     const ready = this.#ready();
-    const r = await this.#send('Page.navigate', { url });
+    let caught = null;
+    this.fileWaiter = (f) => { caught = f; };   // the URL may be a file, which the interceptor takes (intercept.js)
+    let r;
+    try { r = await this.#send('Page.navigate', { url }); } finally { this.fileWaiter = null; }
+    if (caught) {
+      ready.cancel();
+      if (!caught.file) throw new Err('not_shown', `${url} is a file (${caught.mime}), not a page, and was not saved: ${caught.error}. The tab is still on ${before}.`);
+      return `${url} is a file (${caught.mime}, ${Math.max(1, Math.ceil(caught.bytes / 1024))} kB), not a page. Tabharbor saved it to ${caught.file}; read it from there. The tab is still on ${before}.`;
+    }
     if (r.errorText === 'net::ERR_BLOCKED_BY_CLIENT') { ready.cancel(); throw new Err('navigation_blocked', `${url} was blocked inside the browser before it loaded (net::ERR_BLOCKED_BY_CLIENT). ${this.#who('blocking')} The tab is still on ${before}.`); }
     if (r.errorText && r.errorText !== 'net::ERR_ABORTED') { ready.cancel(); throw new Err('navigation_failed', `${url}: ${r.errorText}`); }
     // Aborted: the response never became a page. Chrome turned it into a download, or something outside the page
@@ -239,6 +249,8 @@ export class Tab {
       finish = (v) => { clearTimeout(cap); clearTimeout(quiet); for (const off of offs) off(); resolve(v); };
       const settle = () => { if (!parsed) return; clearTimeout(quiet); quiet = setTimeout(() => finish(true), 500); };
       listen('Page.loadEventFired', () => finish(true));
+      // A load that was stopped (a file taken, a navigation aborted) ends here instead of waiting out the cap.
+      listen('Page.frameStoppedLoading', (p) => { if (p.frameId === this.targetId) finish(true); });
       listen('Page.domContentEventFired', () => { parsed = true; settle(); });
       for (const e of ['Network.requestWillBeSent', 'Network.loadingFinished', 'Network.loadingFailed']) listen(e, settle);
     });

@@ -32,7 +32,7 @@ async function save(tab, url, { dest, out, cfg, lease }) {
   const res = await fetchWithSession(tab, url, cfg, lease);
   const max = cfg.maxDownloadMB * 1048576;
   if (Number(res.headers.get('content-length')) > max) throw new Err('too_large', `The file is ${mb(res.headers.get('content-length'))}, over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB).`);
-  const file = isFolder(dest, out) ? freeName(dest, fileName(res, url)) : dest;
+  const file = isFolder(dest, out) ? freeName(dest, fileName(res.headers.get('content-disposition'), url)) : dest;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const part = `${file}.part`;
   let bytes = 0;
@@ -60,9 +60,12 @@ async function clickDownload(tab, target, timeoutMs, ctx) {
   const mark = tab.dev.mark();
   await tab.everyFrame(HOLD_BLOBS);
   const chrome = await watchDownloads(tab);
+  let caught = null;
+  tab.fileWaiter = (f) => { caught = f; };   // a file response the tab's interceptor took before Chrome saw it
   try {
     await tab.click(target);
-    let d = await until(async () => (await chrome.find()) || tab.dev.downloadSince(mark), timeoutMs);
+    let d = await until(async () => caught || (await chrome.find()) || tab.dev.downloadSince(mark), timeoutMs);
+    if (d && d === caught) return place(caught, ctx);
     // A stopped response is also what Chrome's own download looks like for a moment, before Chrome announces it.
     if (d?.stopped) d = (await until(() => chrome.find(), 1000)) || d;
     if (!d) throw new Err('no_download', `Clicking ${target} started no download within ${timeoutMs}ms: Chrome announced none and no file arrived. If the page now shows a link, download that; network lists what the page requested.`);
@@ -88,7 +91,16 @@ async function clickDownload(tab, target, timeoutMs, ctx) {
     if (done?.state === 'canceled') throw new Err('download_failed', `${firstLine(failure.message)} Chrome's own download of it was cancelled as well${tab.isolated ? '' : `, by something outside the page. ${who(tab)}`}`);
     if (done?.state === 'completed') throw new Err('download_failed', `${firstLine(failure.message)} Chrome did save the file itself${done.name ? ` as ${done.name}` : ''}, in its download folder.`);
     throw failure;
-  } finally { chrome.stop(); }
+  } finally { chrome.stop(); tab.fileWaiter = null; }
+}
+
+/** Move a file the interceptor already saved to where the caller asked for it. */
+function place(f, { dest, out }) {
+  if (!f.file) throw new Err(f.error.includes('limit') ? 'too_large' : 'download_failed', `${f.url} was not saved: ${f.error}.`);
+  const file = isFolder(dest, out) ? freeName(dest, path.basename(f.file)) : dest;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try { fs.renameSync(f.file, file); } catch { fs.copyFileSync(f.file, file); fs.rmSync(f.file, { force: true }); }
+  return `saved ${file} (${mb(f.bytes)}, ${f.mime}) from ${new URL(f.url).host}; Tabharbor took it before the browser did, so no download manager or Downloads copy was involved`;
 }
 
 /** Downloads Chrome reports browser-wide, kept when they come from this tab's frames or from a window it opened. */
@@ -178,12 +190,12 @@ function referrer(pageUrl, to) {
   return { referer: from.origin === to.origin ? from.href.split('#')[0] : `${from.origin}/` };
 }
 
-const mb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} kB`);
+export const mb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} kB`);
 const isFolder = (dest, raw) => /[\\/]$/.test(raw) || (fs.existsSync(dest) && fs.statSync(dest).isDirectory());
 
 /** The server's file name (Content-Disposition), else the URL's last segment, made safe for any filesystem. */
-function fileName(res, url) {
-  const cd = res.headers.get('content-disposition') || '';
+export function fileName(cd, url) {
+  cd ||= '';
   let name = /filename\*\s*=\s*[^']*''([^;]+)/i.exec(cd)?.[1];
   if (name) { try { name = decodeURIComponent(name); } catch {} }
   name ||= /filename\s*=\s*"?([^";]+)"?/i.exec(cd)?.[1];
@@ -193,7 +205,7 @@ function fileName(res, url) {
 }
 
 /** A name in `dir` that does not overwrite anything: "report.docx", else "report (2).docx", … */
-function freeName(dir, name) {
+export function freeName(dir, name) {
   fs.mkdirSync(dir, { recursive: true });
   const { name: stem, ext } = path.parse(name);
   for (let i = 1; ; i++) {

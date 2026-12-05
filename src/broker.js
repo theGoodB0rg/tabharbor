@@ -210,10 +210,11 @@ export class Broker {
       tab.onNote = (text) => lease.notes.push(`${name}: ${text}`);
       tab.loadWaitMs = this.cfg.loadWaitSeconds * 1000;
       tab.isolated = lease.browser === 'isolated';
+      tab.maxDownloadBytes = this.cfg.maxDownloadMB * 1048576;
       tab.extensions = this.#browserOf(lease).extensions?.(lease.profile) ?? null;
       await tab.init();
       // Not best-effort: a task that must tag its traffic does not get a tab that would send it untagged.
-      if (lease.header || lease.routes.length) await Interceptor.of(tab, lease).apply();
+      await Interceptor.of(tab, lease).apply();   // header, route rules, and files arriving in the tab
       if (!this.leases.has(lease.id)) throw new Err('no_lease', 'The lease was released while the tab was opening.');
       lease.tabs.set(name, tab);
       return { name, tab };
