@@ -11,11 +11,14 @@
 // Files: a response to the tab's own page that is a file (an attachment, a PDF, a ZIP…) is taken here, as soon as its
 // headers arrive, and written to disk by Tabharbor. Chrome never receives it, so it never starts a download: no
 // download manager (IDM's extension takes such files and opens its dialog on the user's screen), no second copy in the
-// Downloads folder, and a link that works only once is used once.
+// Downloads folder, and a link that works only once is used once. A file Chrome can show (a PDF, audio, video) is then
+// shown in the tab from the saved copy. A local file Chrome can show is left alone: it is no download, and no
+// download manager looks at it.
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { headerFor } from './policy.js';
-import { fileName, freeName, mb, taskDir } from './download.js';
+import { fileName, freeName, mb, taskDir, viewable } from './download.js';
 
 // What a tab shows as a page. Anything else arriving as the page is a file.
 const SHOWN = /^(text\/|application\/(xhtml\+xml|xml|json|javascript|ld\+json|rss\+xml|atom\+xml)$|image\/|multipart\/)/;
@@ -36,7 +39,11 @@ export class Interceptor {
     const patterns = routes.length || (header && !allowed?.length) ? [{ urlPattern: '*' }]
       : header ? allowed.map((h) => ({ urlPattern: `*${h.replace(/^\*\./, '')}*` })) : [];
     patterns.push({ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' });
-    if (!this.#listening) { this.#listening = true; this.tab.on('Fetch.requestPaused', (p) => this.#paused(p).catch(() => {})); }
+    // A paused request must always be answered, or the tab hangs: a fault in #paused lets it through unchanged.
+    if (!this.#listening) {
+      this.#listening = true;
+      this.tab.on('Fetch.requestPaused', (p) => this.#paused(p).catch(() => this.tab.send('Fetch.continueRequest', { requestId: p.requestId }).catch(() => {})));
+    }
     await this.tab.send('Fetch.enable', { patterns });
   }
 
@@ -44,7 +51,8 @@ export class Interceptor {
     const { requestId, request: req } = p;
     const answer = (method, params = {}) => this.tab.send(method, { requestId, ...params }).catch(() => {});
     if (p.responseStatusCode !== undefined || p.responseErrorReason) {
-      return p.frameId === this.tab.targetId && isFile(p) ? this.#takeFile(p) : answer('Fetch.continueRequest');
+      const local = req.url.startsWith('file:') && viewable(responseHeader(p, 'content-type'), new URL(req.url).pathname);
+      return p.frameId === this.tab.targetId && !local && isFile(p) ? this.#takeFile(p) : answer('Fetch.continueRequest');
     }
     const { routes, header, allowed } = this.lease;
     const hit = routes.find((r) => req.url.includes(r.url));
@@ -57,13 +65,13 @@ export class Interceptor {
 
   /** Stream the file to the lease's folder, then end the request so the tab stays where it was. Whoever is waiting for
    *  it (navigate, download) is handed it; otherwise the task is told with its next call. */
-  async #takeFile({ requestId, request: req, responseHeaders = [] }) {
+  async #takeFile(p) {
+    const { requestId, request: req } = p, h = (n) => responseHeader(p, n);
     const tab = this.tab, send = (m, params) => tab.send(m, params, 60000);
-    const header = (n) => responseHeaders.find((h) => h.name.toLowerCase() === n)?.value || '';
     let stream;
     try { ({ stream } = await send('Fetch.takeResponseBodyAsStream', { requestId })); }
     catch { return send('Fetch.continueRequest', { requestId }).catch(() => {}); }   // not readable here: the browser has it
-    const file = freeName(taskDir(this.lease), withExtension(fileName(header('content-disposition'), req.url), header('content-type')));
+    const file = freeName(taskDir(this.lease), withExtension(fileName(h('content-disposition'), req.url), h('content-type')));
     const max = tab.maxDownloadBytes || Infinity;
     let bytes = 0, error = null;
     const fd = fs.openSync(`${file}.part`, 'w', 0o600);
@@ -79,10 +87,13 @@ export class Interceptor {
     } catch (e) { error = `reading it failed (${e.message})`; }
     finally { fs.closeSync(fd); send('IO.close', { handle: stream }).catch(() => {}); }
     if (error) fs.rmSync(`${file}.part`, { force: true }); else fs.renameSync(`${file}.part`, file);
-    const info = { url: req.url, file: error ? null : file, error, bytes, mime: header('content-type').split(';')[0] || 'unknown type' };
+    const info = { url: req.url, file: error ? null : file, error, bytes, mime: h('content-type').split(';')[0] || 'unknown type' };
     await send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {});
-    if (tab.fileWaiter) tab.fileWaiter(info);
-    else tab.onNote?.(info.file ? `${info.url} was a file, not a page: Tabharbor saved it to ${info.file} (${mb(bytes)}, ${info.mime}); the browser never received it.`
+    if (tab.fileWaiter) return tab.fileWaiter(info);
+    // Nobody asked for it: the page, or the user, opened it. A file Chrome can show is shown, as they expect.
+    const shown = info.file && viewable(info.mime, info.file);
+    if (shown) tab.send('Page.navigate', { url: pathToFileURL(info.file).href }).catch(() => {});
+    tab.onNote?.(info.file ? `${info.url} was a file, not a page: Tabharbor saved it to ${info.file} (${mb(bytes)}, ${info.mime}); the browser never received it.${shown ? ' It is shown in the tab from that copy; read the file itself for the content.' : ''}`
       : `${info.url} was a file, not a page, and was not saved: ${error}.`);
   }
 }
@@ -97,10 +108,11 @@ function withExtension(name, type) {
 }
 
 /** A successful response to the page that a tab would not show as a page: an attachment, or a type such as PDF or ZIP. */
-function isFile({ responseStatusCode: s, responseHeaders = [] }) {
+const responseHeader = ({ responseHeaders = [] }, n) => responseHeaders.find((x) => x.name.toLowerCase() === n)?.value || '';
+function isFile(p) {
+  const s = p.responseStatusCode;
   if (!(s >= 200 && s < 300) || s === 204 || s === 205) return false;
-  const h = (n) => responseHeaders.find((x) => x.name.toLowerCase() === n)?.value || '';
-  if (/^\s*attachment/i.test(h('content-disposition'))) return true;
-  const mime = h('content-type').split(';')[0].trim().toLowerCase();
+  if (/^\s*attachment/i.test(responseHeader(p, 'content-disposition'))) return true;
+  const mime = responseHeader(p, 'content-type').split(';')[0].trim().toLowerCase();
   return !!mime && !SHOWN.test(mime);
 }

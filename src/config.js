@@ -47,6 +47,8 @@ const DEFAULTS = {
                            // or once the document is parsed and the network has been quiet for 500 ms (mail apps
                            // and Drive never finish loading, so waiting for the load event cost them 30 s each).
   maxDownloadMB: 500,      // largest file the download tool will save
+  notifyOnHandoff: true,   // a desktop notification when a task hands a tab to the user (Windows)
+  handoffMaxMinutes: 60,   // a lease waiting on the user is not reclaimed for idleness for up to this long
   ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
   isolated: { headless: true, proxy: null, proxyBypassList: null },
                            // proxy: default upstream proxy for isolated contexts, e.g. "127.0.0.1:8080" (Caido) so an
@@ -73,7 +75,7 @@ export function loadConfig() {
   }
   const cfg = withDefaults(user);
   if (cfg.browsers.isolated) throw new Err('bad_config', '"isolated" is a reserved browser name.');
-  for (const k of ['leaseTtlMinutes', 'maxLeaseTtlMinutes', 'maxLeaseHours', 'maxTabsPerLease', 'maxDownloadMB', 'commandTimeoutSeconds', 'loadWaitSeconds']) {
+  for (const k of ['leaseTtlMinutes', 'maxLeaseTtlMinutes', 'maxLeaseHours', 'maxTabsPerLease', 'maxDownloadMB', 'commandTimeoutSeconds', 'loadWaitSeconds', 'handoffMaxMinutes']) {
     if (!(Number(cfg[k]) > 0)) throw new Err('bad_config', `"${k}" must be a positive number.`);
   }
   if (!cfg.browsers[cfg.defaultBrowser]) throw new Err('bad_config', `defaultBrowser "${cfg.defaultBrowser}" is not defined under "browsers".`);

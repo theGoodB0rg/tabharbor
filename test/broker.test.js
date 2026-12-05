@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { after, afterEach, before, test } from 'node:test';
 import { Broker } from '../src/broker.js';
 import { dispatch } from '../src/tools.js';
 import { findChrome } from '../src/config.js';
 
 const cfg = (extra = {}) => ({
-  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'], proxyBypassList: '<-loopback>' },
+  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, notifyOnHandoff: false, handoffMaxMinutes: 60, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'], proxyBypassList: '<-loopback>' },
   browsers: { main: { userDataDir: profileDir('main'), args: CHROME_ARGS }, second: { userDataDir: profileDir('second'), args: CHROME_ARGS } }, ...extra,
 });
 const wsOf = (name) => { const [port, p] = fs.readFileSync(path.join(profileDir(name), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
@@ -798,20 +799,30 @@ test('a page that never finishes loading is usable at once; a file that is not s
   const opened = await call(1, 'tab_open', { lease: l, url: `${site.url}/slowload` });
   assert.ok(Date.now() - t0 < 6000, `tab_open took ${Date.now() - t0} ms`);
   assert.match(opened, /slow/);
-  // A URL that names a file is fetched outside the browser, where no download manager sees it; the tab stays put.
+  // A URL that names a file is fetched outside the browser, where no download manager sees it. A PDF is then shown in
+  // the tab from that copy, so the user sees it and the agent is told where to read it.
   const pdf = await call(1, 'navigate', { lease: l, url: `${site.url}/doc.pdf` });
   assert.match(pdf, /is a file, not a page\. Tabharbor fetched it directly .+ and saved (.+doc\.pdf) \(1 kB, application\/pdf\)/);
-  assert.equal(fs.readFileSync(pdf.match(/and saved (.+doc\.pdf) \(/)[1], 'utf8'), '%PDF-1.4 statement');
-  assert.match(pdf, /still on .*slowload/);
+  const saved = pdf.match(/and saved (.+doc\.pdf) \(/)[1];
+  assert.equal(fs.readFileSync(saved, 'utf8'), '%PDF-1.4 statement');
+  assert.match(pdf, /shown in the tab from that copy, in Chrome's own PDF viewer\. .+read .+doc\.pdf itself.+back returns to .*slowload/);
+  assert.match(await call(1, 'eval', { lease: l, js: 'location.href' }), /^file:\/\/\/.+doc\.pdf$/);
+  assert.match(await call(1, 'back', { lease: l }), /slowload/);
   assert.match(await call(1, 'navigate', { lease: l, url: `${site.url}/missing.pdf` }), /missing\.pdf$/m, 'an error answer is shown as a page');
-  // A file the URL does not reveal is taken by the tab's interceptor before the browser gets it, and named by its type.
+  // A file the URL does not reveal is taken by the tab's interceptor before the browser gets it, named by its type, and shown.
   const pdf2 = await call(1, 'navigate', { lease: l, url: `${site.url}/getdoc` });
-  assert.match(pdf2, /is a file \(application\/pdf, 1 kB\), not a page\. Tabharbor saved it to (.+getdoc\.pdf);/);
-  assert.equal(fs.readFileSync(pdf2.match(/saved it to (.+getdoc\.pdf);/)[1], 'utf8'), '%PDF-1.4 no extension');
-  // A link to a file is fetched rather than clicked.
+  assert.match(pdf2, /is a file \(application\/pdf, 1 kB\), not a page\. Tabharbor saved it to (.+getdoc\.pdf)\. It is shown in the tab/);
+  assert.equal(fs.readFileSync(pdf2.match(/saved it to (.+getdoc\.pdf)\./)[1], 'utf8'), '%PDF-1.4 no extension');
+  // A local PDF is opened in Chrome's viewer as it is: no copy is made.
+  const before = fs.readdirSync(path.dirname(saved)).length;
+  assert.match(await call(1, 'navigate', { lease: l, url: pathToFileURL(saved).href }), /doc\.pdf$/m);
+  assert.equal(fs.readdirSync(path.dirname(saved)).length, before, 'nothing new was saved');
+  assert.match(await call(1, 'eval', { lease: l, js: 'location.href' }), /^file:\/\/\/.+doc\.pdf$/);
+  // A link to a file is fetched rather than clicked; a PDF is shown.
   await call(1, 'navigate', { lease: l, url: `${site.url}/dl` });
   await call(1, 'eval', { lease: l, js: `document.body.insertAdjacentHTML('beforeend', '<a id="pdflink" href="/doc.pdf">PDF</a>')` });
-  assert.match(await call(1, 'click', { lease: l, target: '#pdflink' }), /^clicked #pdflink: it links to a file\. .+fetched it directly/);
+  assert.match(await call(1, 'click', { lease: l, target: '#pdflink' }), /^clicked #pdflink: it links to a file\. .+fetched it directly.+shown in the tab/);
+  await call(1, 'back', { lease: l });
   // A plain click on an attachment link: saved the same way, and the task is told with its next call.
   const t1 = Date.now();
   const clicked = await call(1, 'click', { lease: l, target: '#link' });
@@ -834,5 +845,60 @@ test('download: a blob the page revokes at once is still saved', async () => {
   await call(1, 'tab_open', { lease: l, url: `${site.url}/dl` });
   assert.match(await call(1, 'download', { lease: l, target: '#revoked', path: path.join(dir, 'r.txt') }), /saved/);
   assert.equal(fs.readFileSync(path.join(dir, 'r.txt'), 'utf8'), 'gone at once');
+  await call(1, 'release', { lease: l });
+});
+
+test('handoff: the user gets the tab with a note, the task waits and may only look, and the user or the page ends it', async () => {
+  const l = await acquire(1, 'needs-human');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await assert.rejects(call(1, 'handoff', { lease: l }), rejectsWith('bad_args'), 'ask is needed to start');
+  assert.match(await call(1, 'handoff', { lease: l, ask: 'Please tick Agree.', minutes: 0.05 }), /^Still waiting for the user \(0 min so far\) to: Please tick Agree\./);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), '\u23F3 Needs you: form');
+  assert.equal(await call(1, 'eval', { lease: l, js: '!!document.querySelector("[data-tabharbor-handoff]")' }), 'true');
+  // The task may look but not act; the page's own scripts cannot reach the binding that reports the user's answer.
+  await assert.rejects(call(1, 'click', { lease: l, target: '#agree' }), rejectsWith('with_user'));
+  assert.equal(await call(1, 'eval', { lease: l, js: 'typeof __tabharborHandoff' }), 'undefined');
+  // A page cannot press Done for the user: a synthetic click does not count.
+  await call(1, 'eval', { lease: l, js: 'document.querySelector("[data-tabharbor-handoff]").click(); 1' });
+  // The user presses Done (a real click, through a separate client, as a person would).
+  const o = await outsider(wsOf('main'));
+  const target = (await o.pages()).find((p) => p.url.includes('/form'));
+  const { sessionId } = await o.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  const waiting = call(1, 'handoff', { lease: l, minutes: 0.5 });
+  const page = (expression) => o.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId).then((r) => r.result.value);
+  assert.equal(await page('document.querySelector("[data-tabharbor-handoff]").shadowRoot'), null, 'the note is a closed shadow root');
+  const box = await page('document.querySelector("[data-tabharbor-handoff]").getBoundingClientRect().toJSON()');
+  for (const type of ['mousePressed', 'mouseReleased']) await o.send('Input.dispatchMouseEvent', { type, x: box.left + 40, y: box.bottom - 27, button: 'left', clickCount: 1 }, sessionId);
+  assert.match(await waiting, /^The user pressed Done\. The tab is yours again, now on: form/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title + "|" + !!document.querySelector("[data-tabharbor-handoff]")' }), 'form|false');
+  assert.match(await call(1, 'click', { lease: l, target: '#agree' }), /clicked/);
+  // A condition ends it too, and the note follows the user to every page the tab loads meanwhile.
+  await call(1, 'handoff', { lease: l, ask: 'Go to the next page.', minutes: 0.05 });
+  await o.send('Page.navigate', { url: `${site.url}/page?id=next` }, sessionId);
+  await until(async () => (await call(1, 'eval', { lease: l, js: 'document.title' })) === '\u23F3 Needs you: page next', 5000, 'note on the next page');
+  assert.match(await call(1, 'handoff', { lease: l, url: 'id=next', minutes: 0.05 }), /^Done: url "id=next" was reached\./);
+  // cancel takes it back.
+  await call(1, 'handoff', { lease: l, ask: 'Anything.', minutes: 0.05 });
+  assert.match(await call(1, 'handoff', { lease: l, cancel: true }), /cancelled/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'page next');
+  // A task that ends while the user still has the tab leaves it open for them, without the note.
+  await call(1, 'handoff', { lease: l, ask: 'Keep this.', minutes: 0.05 });
+  assert.match(await call(1, 'release', { lease: l }), /left open for the user: t1/);
+  assert.equal(await page('document.title'), 'page next');
+  await o.send('Target.closeTarget', { targetId: target.targetId });
+  o.close();
+  // The isolated browser is headless: nobody could see the note.
+  const iso = await acquire(2, 'iso-handoff', { browser: 'isolated' });
+  await call(2, 'tab_open', { lease: iso, url: `${site.url}/form` });
+  if (!process.env.TH_HEADED) await assert.rejects(call(2, 'handoff', { lease: iso, ask: 'x', minutes: 0.05 }), rejectsWith('bad_args'));
+  await call(2, 'release', { lease: iso });
+});
+
+test('a task confined to a scope may still blank its tab or open a local file', async () => {
+  const l = await acquire(1, 'scoped-blank', { allowedSites: ['127.0.0.1'] });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=s` });
+  assert.match(await call(1, 'navigate', { lease: l, url: 'about:blank' }), /about:blank/);
+  assert.match(await call(1, 'eval', { lease: l, js: '1 + 1' }), /2/);
+  await assert.rejects(call(1, 'navigate', { lease: l, url: 'https://example.com/' }), rejectsWith('out_of_scope'));
   await call(1, 'release', { lease: l });
 });

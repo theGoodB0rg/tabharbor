@@ -74,7 +74,8 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 
 | Group | Tools |
 |---|---|
-| Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease) |
+| Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease; a tab still handed off is always left open) |
+| Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below) |
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
@@ -91,15 +92,26 @@ Targets are a snapshot ref (`e12`) or a selector: CSS, or the forms agents bring
 
 Cross-origin iframes (payment forms, embedded logins) are read in snapshots and driven through their own session; a ref inside one activates by script, since mouse coordinates don't cross the process boundary.
 
+### Handing a step to the user
+
+Some steps need the person: a captcha, a sign-in, an approval, details the agent must not know or cannot know. `handoff { ask: "Solve the captcha, then press Done" }` keeps the lease and gives the tab to the user:
+
+- the tab comes to the front (its window is restored if minimized), its title starts with "⏳ Needs you:", and a note with the request and **Done** / **I can't do this** buttons sits on the page, on every page the tab loads meanwhile;
+- a Windows notification goes out (`notifyOnHandoff`), so the user notices from another window;
+- the call returns when the user presses a button, or when `text`, `selector` or `url` (as in `wait`) is reached. After `minutes` (default 4) it returns "still waiting", and the agent calls it again; nothing is a failure;
+- meanwhile the task may read the tab but not act on it (`with_user`), so it never fights the user for the page, and the lease is not reclaimed for idleness (up to `handoffMaxMinutes`). `cancel: true` takes the tab back; a task that ends leaves the tab open for the user.
+
+The note lives in an isolated world inside a closed shadow root and counts only real clicks, so the page cannot press Done itself. What the user types goes to the site, never to the agent or the log. The headless isolated browser refuses handoff, since nobody could see it.
+
 When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
 
 ### Keeping context small
 
-Tool definitions take up context in every agent session, so the MCP server lists only the **core** pack (14 tools, about 1,600 tokens) plus one small `extra` tool. Everything else is still available: `extra` with no arguments lists the remaining tools and their parameters, and `extra { tool, args }` runs one. Nothing is lost, and sessions that never need DevTools never pay for them.
+Tool definitions take up context in every agent session, so the MCP server lists only the **core** pack (15 tools, about 2,300 tokens) plus one small `extra` tool. Everything else is still available: `extra` with no arguments lists the remaining tools and their parameters, and `extra { tool, args }` runs one. Nothing is lost, and sessions that never need DevTools never pay for them.
 
 | Pack | Tools |
 |---|---|
-| `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `eval`, `screenshot`, `report_problem` |
+| `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `handoff`, `eval`, `screenshot`, `report_problem` |
 | `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
 | `share` | `tabs_all`, `tab_take`, `activity` |
@@ -144,6 +156,8 @@ tabharbor doctor [--prune]       check Chrome, configured browsers, daemon; list
   "disconnectIdleMinutes": 0,
   "maxTabsPerLease": 10,
   "maxDownloadMB": 500,
+  "notifyOnHandoff": true,
+  "handoffMaxMinutes": 60,
   "commandTimeoutSeconds": 30,
   "loadWaitSeconds": 10,
   "ffmpegPath": null,
@@ -171,7 +185,7 @@ Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never
 | A slow page never reads as "nothing happened" | When Chrome does not answer within `commandTimeoutSeconds` (a busy or hung page), a call that had already sent input, a navigation or page script fails with `outcome_unknown`: it may have taken effect, check before repeating. A call that had sent nothing yet fails with `page_busy`. If Chrome answers later, the task gets a note saying the action did reach the page. |
 | No wrong-element clicks | A click whose target is covered fails with `obscured` instead of landing on the overlay. |
 | No "clicked" for a click the page ignored | After a click, Tabharbor watches for up to 1 s for any effect: a change to the page, a navigation, a new window, a request, a dialog. If there is none, the result says so and names what to try. Form fields are not judged (focusing or ticking one changes no markup). |
-| Files never go through the browser when that can be avoided | A URL that names a file (`.pdf`, `.zip`, `.docx`, `.mp4`…) given to `navigate` or `tab_open`, or behind a clicked link, is fetched by the daemon with the tab's login and saved to `~/.tabharbor/downloads/<task>`; the tab stays put. Download managers (IDM's extension) watch the browser's requests and take such files with a dialog on the user's screen, whatever happens inside the tab, so the browser must not request them. If the URL answers with a page (a sign-in wall, an error), it is opened in the tab as usual. A file the URL does not reveal is taken by the tab's interceptor as its headers arrive, so Chrome never starts a download and keeps no copy in Downloads; a download manager may still have seen that request. |
+| Files never go through the browser when that can be avoided | A URL that names a file (`.pdf`, `.zip`, `.docx`, `.mp4`…) given to `navigate` or `tab_open`, or behind a clicked link, is fetched by the daemon with the tab's login and saved to `~/.tabharbor/downloads/<task>`. A file Chrome shows itself (PDF, audio, video) is then shown in the tab from that local copy, in Chrome's own viewer, and the result tells the agent to read the saved file for its content (snapshots cannot see inside the viewer); anything else leaves the tab where it was. A local PDF (`file://`) opens in the viewer as it is. Download managers (IDM's extension) watch the browser's requests and take such files with a dialog on the user's screen, whatever happens inside the tab, so the browser must not request them. If the URL answers with a page (a sign-in wall, an error), it is opened in the tab as usual. A file the URL does not reveal is taken by the tab's interceptor as its headers arrive, so Chrome never starts a download and keeps no copy in Downloads; a download manager may still have seen that request. A PDF, audio or video file taken this way is shown in the tab from the saved copy, also when the user or the page opened it. |
 | No "loaded" for a page that never appeared | A navigation that ends without a page (Chrome turned it into a download, or something outside the page such as a download manager's extension took it) fails with `not_shown`: what the URL was (type, size), where the tab still is, and how to save the file. The profile's extensions that can take downloads or block requests are named, read from the profile's own files. |
 | Downloads that cannot be lost | A clicked download is caught from Chrome's per-tab and browser-wide download events (matched to the tab's own frames and the windows it opened), a response sent as an attachment, or a file response that something outside the page stopped. Tabharbor fetches the file itself; Chrome's copy is cancelled only after that worked, and is copied instead when it did not (a single-use link). A blob link the page revokes at once is held for a minute. |
 | Refused writes explained | A file the OS refuses to write (download, screenshot, pdf, recording) fails with `write_blocked` when Windows Controlled Folder Access did it (read from the Defender log: which program, which protected folder, where to save instead), otherwise `write_failed`. |
@@ -269,8 +283,10 @@ src/browser.js     find / launch / connect a Chrome; isolated browser
 src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
 src/devtools.js    console, network log and script injection for a tab
 src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
-src/intercept.js   the one request interceptor per tab: the lease's route rules and header
-src/download.js    save files with a tab's login, re-checking policy at every redirect
+src/intercept.js   the one request interceptor per tab: the lease's route rules and header, files arriving
+src/download.js    save files with a tab's login, re-checking policy at every redirect; show viewable ones
+src/handoff.js     hand a tab to the user for a step only they can do, and wait for them
+src/notify.js      Windows desktop notifications (no dependencies)
 src/writeguard.js  explain refused writes (Windows Controlled Folder Access, from the Defender log)
 src/record.js      video of a tab from the screencast, joined with ffmpeg
 src/format.js      compact rendering of record lists (fewer tokens)

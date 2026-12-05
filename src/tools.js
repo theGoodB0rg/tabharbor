@@ -7,6 +7,7 @@ import { Audit, imageTokens } from './audit.js';
 import { toText } from './format.js';
 import * as extras from './extras.js';
 import { download, saveIfFile } from './download.js';
+import { handoff } from './handoff.js';
 import { record } from './record.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 import { explainWrite } from './writeguard.js';
@@ -21,12 +22,11 @@ export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
     params: { task: { ...S, description: 'Short name of what you are doing, e.g. "check-gmail".' }, browser: { ...S, description: 'Browser name or "isolated".' }, profile: { ...S, description: 'Chrome profile by name (e.g. "Vera"). Default: the main one.' }, ttlMinutes: { ...N, description: 'Idle minutes before reclaim (default 15, capped by the machine\'s config).' }, ownerPid: { ...N, description: 'CLI use: reclaim the lease when this process exits.' }, allowedSites: { type: 'array', items: S, description: 'Confine this task to these hosts (and subdomains), e.g. a bounty scope. Anything else is refused.' }, rateLimitPerMin: { ...N, description: 'Cap this task\'s navigations and requests to N per minute.' }, header: { ...S, description: 'Add this header to the task\'s requests, as "Name: value" (e.g. a program-required identifier); only to allowedSites hosts when those are given.' }, proxy: { ...S, description: 'Isolated browser only: route this task\'s traffic through a capture proxy as "host:port" (e.g. Caido "127.0.0.1:8080"), so every request is recorded and replayable. "none" disables the configured default. Never allowed on the user\'s real Chrome.' } } },
-  { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease.',
+  { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease. A tab still handed to the user (handoff) is always left open.',
     params: { keep: { type: 'array', items: S, description: 'Your tabs (t1, t2…) to hand to the user: left open, owned by no task.' } },
     run: async (broker, lease, p) => {
-      const keep = [...new Set([].concat(p.keep || []))];
-      await broker.release(lease.id, 'released', keep);
-      return keep.length ? `released; left open for the user: ${keep.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed';
+      const kept = await broker.release(lease.id, 'released', [...new Set([].concat(p.keep || []))]);
+      return kept.length ? `released; left open for the user: ${kept.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed';
     } },
 
   { name: 'tab_open', on: 'lease', args: ['url'], description: 'Open a new tab owned by your lease (in the background, without taking window focus) and make it current.', params: { url: S },
@@ -49,7 +49,7 @@ export const TOOLS = [
   { name: 'activity', on: 'broker', description: 'See which other tasks are using the browser right now, what tabs they have, and what they recently did. Check this before changing shared state on a site (settings, drafts, carts) that another task may also be using.',
     params: { limit: { ...N, description: 'How many recent actions to show (default 25).' }, ...LEASE } },
 
-  { name: 'navigate', on: 'tab', args: ['url'], required: ['url'], description: 'Load a URL in your tab. A file URL (.pdf, .zip…) is saved instead, and the result says where.', params: { url: S }, run: async (t, p, cfg, lease) => (await saveIfFile(t, p.url, cfg, lease)) ?? t.navigate(p.url) },
+  { name: 'navigate', on: 'tab', args: ['url'], required: ['url'], description: 'Load a URL in your tab. A file is saved, and the result says where; a PDF, audio or video file is then also shown in the tab from that copy.', params: { url: S }, run: async (t, p, cfg, lease) => (await saveIfFile(t, p.url, cfg, lease)) ?? t.navigate(p.url) },
   { name: 'back', on: 'tab', description: 'Go back in history.', params: {}, run: (t) => t.history(-1) },
   { name: 'forward', on: 'tab', description: 'Go forward in history.', params: {}, run: (t) => t.history(1) },
   { name: 'reload', on: 'tab', description: 'Reload the page.', params: {}, run: (t) => t.reload() },
@@ -75,6 +75,9 @@ export const TOOLS = [
   { name: 'scroll', on: 'tab', description: 'Scroll an element into view (target) or the page by pixels (dy / dx).', params: { target: TARGET, dy: N, dx: N }, aliases: { by: 'dy', y: 'dy', x: 'dx' }, run: (t, p) => t.scroll(p) },
   { name: 'wait', on: 'tab', description: 'Wait for text, a selector, or a URL to appear (or go away with gone:true), or for a fixed time.',
     params: { text: S, selector: S, url: { ...S, description: 'Part of the address the tab should reach, e.g. after a sign-in redirect.' }, gone: B, ms: N, timeoutMs: N }, aliases: { timeout: 'timeoutMs', urlContains: 'url' }, run: (t, p) => t.wait(p) },
+  { name: 'handoff', on: 'tab', description: 'Hand your tab to the user for a step only they can do (a captcha, a sign-in, an approval, details you must not know) and wait. The tab comes to the front with a note showing ask, and the user gets a desktop notification. Ends when the user presses Done (or declines) in the note, or when text, selector or url (as in wait) is reached. After minutes (default 4) it returns "still waiting": call it again to keep waiting. Until it ends, your actions on the tab are refused; cancel:true takes it back.',
+    params: { ask: { ...S, description: 'What the user should do, in a sentence or two.' }, text: S, selector: S, url: S, gone: B, minutes: { ...N, description: 'How long this call waits before returning "still waiting" (default 4, at most 10).' }, cancel: B },
+    aliases: { message: 'ask', prompt: 'ask', instructions: 'ask' }, run: (t, p, cfg, lease) => handoff(t, p, cfg, lease) },
   { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S }, aliases: { expression: 'js', code: 'js', script: 'js' },
     run: async (t, p) => toText(await t.evaluate(p.js)) },
   { name: 'screenshot', on: 'tab', args: ['path'], description: 'Capture the tab as PNG. With "path" it is saved to that file; otherwise the image is returned.', params: { path: S, fullPage: B },
@@ -115,7 +118,7 @@ export const TOOLS = [
 // `core` is listed by default; everything else stays reachable through the `extra` tool (see mcp.js) at no standing
 // cost. The CLI and the daemon always accept every tool.
 export const PACKS = {
-  core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'eval', 'screenshot', 'report_problem'],
+  core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'handoff', 'eval', 'screenshot', 'report_problem'],
   page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
   share: ['tabs_all', 'tab_take', 'activity'],
@@ -248,6 +251,8 @@ async function execute(broker, connId, name, params, seen) {
     else {
       tab = seen.tab = broker.tab(lease, params.tab);
       seen.tabName = params.tab || lease.current; seen.url = tab.url; tab.secretInput = false; tab.acted = false;
+      // A tab handed to the user is theirs until the handoff ends: the task may look, not act.
+      if (tab.handoff && name !== 'handoff' && !READ_ONLY.has(name)) throw new Err('with_user', `${seen.tabName} is with the user (handoff: "${tab.handoff.ask}"), so ${name} is refused until they finish. Call handoff to wait for them, or handoff with cancel:true to take the tab back.`);
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
       if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
       out = await tab.run(() => tool.run(tab, params, broker.cfg, lease)).catch((e) => { throw explainWrite(timedOut(e, name, tab)); });

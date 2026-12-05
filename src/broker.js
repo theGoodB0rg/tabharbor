@@ -8,6 +8,7 @@ import { Browser, IsolatedBrowser, reapIsolated, sweepStaleIsolated } from './br
 import { Tab } from './tab.js';
 import { Interceptor } from './intercept.js';
 import { saveIfFile } from './download.js';
+import { endHandoff } from './handoff.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
 import { Audit } from './audit.js';
@@ -79,7 +80,9 @@ export class Broker {
     return lease;
   }
 
-  /** @param {string[]} keep tab names to hand over to the user: left open and free, owned by nobody. */
+  /** @param {string[]} keep tab names to hand over to the user: left open and free, owned by nobody. A tab still
+   *  handed to the user (handoff) is kept too: a task ending never closes a page under the user's hands.
+   *  @returns {string[]|false} the names of the tabs left open, or false if there was no such lease. */
   async release(leaseId, reason = 'released', keep = []) {
     const lease = this.leases.get(leaseId);
     if (!lease) return false;
@@ -93,7 +96,9 @@ export class Broker {
     if (this.#ended.size > 200) this.#ended.delete(this.#ended.keys().next().value);
     const browser = this.#browserOf(lease);
     const cdp = browser?.cdp;
+    if (lease.browser !== 'isolated') keep = [...keep, ...[...lease.tabs].filter(([n, t]) => t.handoff && !keep.includes(n)).map(([n]) => n)];
     for (const [name, tab] of lease.tabs) {
+      await endHandoff(tab);
       // A kept tab is let go like a taken-over one: detached and left open, never closed or journaled for cleanup.
       if (keep.includes(name)) tab.borrowed = true;
       tab.dispose(keep.includes(name) ? 'handed to the user' : `lease ${reason}`);
@@ -106,7 +111,7 @@ export class Broker {
     this.log(`release ${leaseId} task="${lease.task}" (${reason})`);
     this.audit.write({ event: 'lease ended', reason, task: lease.task, lease: lease.id.slice(0, 4), browser: lease.browser });
     await this.#maybeStopIsolated();
-    return true;
+    return keep;
   }
 
   /** A client process went away: everything it was holding is reclaimed. */
@@ -423,7 +428,8 @@ export class Broker {
     const now = Date.now();
     if (this.#stuck.size && !this.#retrying) { this.#retrying = true; this.#retryStuck().finally(() => { this.#retrying = false; }); }
     for (const l of [...this.leases.values()]) {
-      if (l.busy) { l.used = now; continue; }
+      // Waiting for the user is not idleness, up to handoffMaxMinutes: past that the agent is presumed gone.
+      if (l.busy || [...l.tabs.values()].some((t) => t.handoff && now - t.handoff.started < this.cfg.handoffMaxMinutes * 60000)) { l.used = now; continue; }
       if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
       else if (now > l.endsAt) this.release(l.id, `reached the maximum lease length of ${this.cfg.maxLeaseHours} h`).catch(() => {});
       else if (l.ownerPid && !pidAlive(l.ownerPid)) this.release(l.id, `owner process ${l.ownerPid} exited`).catch(() => {});

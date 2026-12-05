@@ -3,6 +3,7 @@
 import { Err } from './errors.js';
 import { DevTools } from './devtools.js';
 import { normalizeUrl } from './policy.js';
+import { showSaved, viewable } from './download.js';
 
 const INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'slider',
   'spinbutton', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'listbox', 'treeitem', 'textarea']);
@@ -14,6 +15,8 @@ const KEYS = {
 };
 const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A wait condition in words ("selector #x", "text \"Saved\"", "url /done"), or null if none was given. */
+export const condition = ({ selector, text, url }) => (selector ? `selector ${selector}` : text ? `text ${JSON.stringify(text)}` : url ? `url ${JSON.stringify(url)}` : null);
 // Commands that act on the page. Once one is sent, a timeout no longer means "nothing happened".
 const EFFECT = /^(Input\.|DOM\.setFileInputFiles|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog))/;
 
@@ -180,7 +183,9 @@ export class Tab {
     if (caught) {
       ready.cancel();
       if (!caught.file) throw new Err('not_shown', `${url} is a file (${caught.mime}), not a page, and was not saved: ${caught.error}. The tab is still on ${before}.`);
-      return `${url} is a file (${caught.mime}, ${Math.max(1, Math.ceil(caught.bytes / 1024))} kB), not a page. Tabharbor saved it to ${caught.file}; read it from there. The tab is still on ${before}.`;
+      const head = `${url} is a file (${caught.mime}, ${Math.max(1, Math.ceil(caught.bytes / 1024))} kB), not a page. Tabharbor saved it to ${caught.file}.`;
+      const shown = viewable(caught.mime, caught.file);
+      return shown ? `${head} ${await showSaved(this, caught.file, shown, before)}` : `${head} Read it from there. The tab is still on ${before}.`;
     }
     if (r.errorText === 'net::ERR_BLOCKED_BY_CLIENT') { ready.cancel(); throw new Err('navigation_blocked', `${url} was blocked inside the browser before it loaded (net::ERR_BLOCKED_BY_CLIENT). ${this.#who('blocking')} The tab is still on ${before}.`); }
     if (r.errorText && r.errorText !== 'net::ERR_ABORTED') { ready.cancel(); throw new Err('navigation_failed', `${url}: ${r.errorText}`); }
@@ -746,27 +751,27 @@ export class Tab {
 
   async wait({ ms, text, selector, url, gone, timeoutMs = 15000 } = {}) {
     if (ms !== undefined) { await sleep(Math.min(Number(ms) || 0, 60000)); return `waited ${ms}ms`; }
-    const cond = selector ? `(() => { ${IN_PAGE}\n return findAll(${JSON.stringify(selector)}).length > 0; })()`
-      : text ? `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})`
-        : url ? `location.href.includes(${JSON.stringify(url)})` : null;
-    if (!cond) throw new Err('bad_args', 'wait needs one of: ms, text, selector, url');
-    if (url) {   // the address is known without asking the page, which may be mid-navigation
-      for (const deadline = Date.now() + timeoutMs; ;) {
-        this.#alive();
-        await this.refreshInfo();
-        if (this.url.includes(url) === !gone) return `url ${gone ? 'no longer contains' : 'contains'} ${JSON.stringify(url)}: ${this.url}`;
-        if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms for the address to ${gone ? 'stop containing' : 'contain'} ${JSON.stringify(url)}; it is ${this.url}`);
-        await sleep(200);
+    const cond = { selector, text, url, gone };
+    if (!condition(cond)) throw new Err('bad_args', 'wait needs one of: ms, text, selector, url');
+    for (const deadline = Date.now() + timeoutMs; ;) {
+      if (await this.met(cond)) return url ? `url ${gone ? 'no longer contains' : 'contains'} ${JSON.stringify(url)}: ${this.url}` : `${condition(cond)} ${gone ? 'is gone' : 'is present'}`;
+      if (Date.now() > deadline) {
+        if (url) throw new Err('timeout', `Waited ${timeoutMs}ms for the address to ${gone ? 'stop containing' : 'contain'} ${JSON.stringify(url)}; it is ${this.url}`);
+        throw new Err('timeout', `Waited ${timeoutMs}ms for ${condition(cond)} to ${gone ? 'go away' : 'appear'}; it did not.${await this.#waitDiagnosis(selector, text)}`);
       }
+      await sleep(url ? 200 : 150);
     }
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      this.#alive();
-      const ok = await this.evaluate(cond).catch((e) => { if (e.code === 'dialog_open' || e.code === 'tab_gone') throw e; return false; });
-      if (ok === !gone) return `${selector ? 'selector ' + selector : 'text ' + JSON.stringify(text)} ${gone ? 'is gone' : 'is present'}`;
-      if (Date.now() > deadline) throw new Err('timeout', `Waited ${timeoutMs}ms for ${selector ? 'selector ' + selector : 'text ' + JSON.stringify(text)} to ${gone ? 'go away' : 'appear'}; it did not.${await this.#waitDiagnosis(selector, text)}`);
-      await sleep(150);
-    }
+  }
+  /** One check of a wait condition: the selector or text is on the page, or the address contains url (or, with gone,
+   *  the opposite). The address is known without asking the page, which may be mid-navigation. */
+  async met({ selector, text, url, gone }) {
+    this.#alive();
+    if (url) { await this.refreshInfo(); return this.url.includes(url) === !gone; }
+    const cond = selector ? `(() => { ${IN_PAGE}
+ return findAll(${JSON.stringify(selector)}).length > 0; })()`
+      : `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})`;
+    const ok = await this.evaluate(cond).catch((e) => { if (e.code === 'dialog_open' || e.code === 'tab_gone') throw e; return false; });
+    return ok === !gone;
   }
 
   /** What the page did contain when a wait timed out, so a stale selector reads as a stale selector, not a tool fault. */

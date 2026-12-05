@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Err } from './errors.js';
@@ -25,8 +26,25 @@ export function taskDir(lease) {
   return dir;
 }
 
+// Files Chrome shows itself, in its PDF viewer or media player. Such a file is shown in the tab from Tabharbor's own
+// copy (a file: URL), so the user sees it there and still no download manager ever sees a request for it.
+const VIEWABLE = /^(application\/pdf|video\/(mp4|webm|ogg)|audio\/(mpeg|mp3|mp4|aac|ogg|opus|wav|x-wav|wave|webm|flac|x-flac))$/;
+const VIEW_EXT = { '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.flac': 'audio/flac' };
+/** The type Chrome would show this file as, or null if Chrome would not show it. A server that sends a PDF as
+ *  application/octet-stream is common, so the file's extension counts too. */
+export function viewable(mime, file = '') {
+  const m = String(mime || '').split(';')[0].trim().toLowerCase();
+  return VIEWABLE.test(m) ? m : VIEW_EXT[path.extname(file).toLowerCase()] || null;
+}
+/** Show a saved file in the tab, and say so in the words an agent needs: where the file is, and how to read it. */
+export async function showSaved(tab, file, mime, before) {
+  await tab.navigate(pathToFileURL(file).href);
+  return `It is shown in the tab from that copy, in Chrome's own ${mime === 'application/pdf' ? 'PDF viewer' : 'media player'}. snapshot and text cannot read inside the viewer: read ${file} itself for the content. back returns to ${before}.`;
+}
+
 /** If `url` names a file, fetch it outside the browser into the task's folder and say so; null if it is not a file
- *  URL, or turned out to be a page (which the caller then opens in the tab as usual). */
+ *  URL, or turned out to be a page (which the caller then opens in the tab as usual). A file Chrome can show (a PDF,
+ *  audio, video) is then shown in the tab from the saved copy. */
 export async function saveIfFile(tab, url, cfg, lease) {
   let u; try { u = new URL(url, /^https?:/.test(tab.url) ? tab.url : undefined); } catch { return null; }
   if (!/^https?:$/.test(u.protocol) || !FILE_URL.test(u.pathname)) return null;
@@ -34,7 +52,10 @@ export async function saveIfFile(tab, url, cfg, lease) {
   // An error answer (404, a sign-in redirect loop) is opened in the tab like any page, so the agent sees it.
   const saved = await save(tab, u.href, { dest: dir, out: dir + path.sep, cfg, lease, onlyFile: true })
     .catch((e) => { if (e.code === 'download_failed') return null; throw e; });
-  return saved && `${u.href} is a file, not a page. Tabharbor fetched it directly with the tab's login, not through the browser (so no download manager took it), and ${saved}. The tab is still on ${tab.url}.`;
+  if (!saved) return null;
+  const head = `${u.href} is a file, not a page. Tabharbor fetched it directly with the tab's login, not through the browser (so no download manager took it), and ${saved.text}.`;
+  const before = tab.url, shown = viewable(saved.type, saved.file);
+  return shown ? `${head} ${await showSaved(tab, saved.file, shown, before)}` : `${head} The tab is still on ${before}.`;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -47,10 +68,11 @@ export async function download(tab, { path: out, url, target, timeoutMs = 15000 
       return u && !/^javascript:/i.test(u) && u.split('#')[0] !== location.href.split('#')[0] ? u : null;`);
     if (!url) return clickDownload(tab, target, timeoutMs, { dest, out, cfg, lease });
   }
-  return save(tab, url, { dest, out, cfg, lease });
+  return (await save(tab, url, { dest, out, cfg, lease })).text;
 }
 
-/** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name). */
+/** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name).
+ *  Returns { file, type, text }, or null when onlyFile is set and the answer is a page. */
 async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
   url = new URL(url, tab.url).href;
   const res = await fetchWithSession(tab, url, cfg, lease);
@@ -72,7 +94,8 @@ async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
     }, fs.createWriteStream(part, { mode: 0o600 }));
     fs.renameSync(part, file);
   } catch (e) { fs.rmSync(part, { force: true }); throw e; }
-  return `saved ${file} (${mb(bytes)}, ${res.headers.get('content-type') || 'unknown type'}) from ${new URL(url).host || url.slice(0, 30)}`;
+  const type = res.headers.get('content-type') || 'unknown type';
+  return { file, type, text: `saved ${file} (${mb(bytes)}, ${type}) from ${new URL(url).host || url.slice(0, 30)}` };
 }
 
 // Pages often revoke a blob: link the moment they have clicked it, so it is held for a minute and can still be read.
@@ -96,7 +119,7 @@ async function clickDownload(tab, target, timeoutMs, ctx) {
     if (d?.stopped) d = (await until(() => chrome.find(), 1000)) || d;
     if (!d) throw new Err('no_download', `Clicking ${target} started no download within ${timeoutMs}ms: Chrome announced none and no file arrived. If the page now shows a link, download that; network lists what the page requested.`);
     let saved, failure;
-    try { saved = await save(tab, d.url, ctx); } catch (e) { if (!d.guid || ['out_of_scope', 'blocked_url', 'blocked_site', 'too_large'].includes(e.code)) throw e; failure = e; }
+    try { saved = (await save(tab, d.url, ctx)).text; } catch (e) { if (!d.guid || ['out_of_scope', 'blocked_url', 'blocked_site', 'too_large'].includes(e.code)) throw e; failure = e; }
     const c = d.guid && chrome.get(d.guid);
     if (saved) {
       if (c?.state === 'inProgress') await tab.cancelDownload(d.guid).catch(() => {});

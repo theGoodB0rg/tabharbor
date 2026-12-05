@@ -42,6 +42,7 @@ const hostBlocked = hostMatch;
 export function checkScope(lease, url, action = 'open') {
   if (!lease?.allowed?.length) return;
   let host; try { host = new URL(normalizeUrl(url)).hostname; } catch { return; }
+  if (!host) return;   // about:blank, a local file, data: — no site, so nothing a site scope could be about
   if (!hostMatch(host, lease.allowed)) throw new Err('out_of_scope', `${host} is not in this task's allowed scope (${lease.allowed.join(', ')}); agents may not ${action} it.`);
 }
 
