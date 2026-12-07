@@ -51,6 +51,8 @@ const DEFAULTS = {
   handoffMaxMinutes: 60,   // a lease waiting on the user is not reclaimed for idleness for up to this long
   ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
   pythonPath: null,        // for the overlay tool; default: python on PATH
+  overlayInRecordings: false, // may the overlay note appear in screen recordings, screenshots and screen sharing.
+                           // Off: only the user sees it, on their own screen (Windows 10 2004 and later).
   isolated: { headless: true, proxy: null, proxyBypassList: null },
                            // proxy: default upstream proxy for isolated contexts, e.g. "127.0.0.1:8080" (Caido) so an
                            // agent's browser traffic is captured/replayable/scope-checked. Isolated only; the user's

@@ -112,7 +112,7 @@ When the user does the work in the page and the agent reads along (hints for a f
 - it follows its element as the page scrolls, stays inside the page's viewport, and hides while the tab is not the visible one;
 - one note exists at a time. Calling `overlay` again replaces it, `clear: true` removes it, and it goes when the tab is closed or the lease ends.
 
-It is an ordinary window, so it appears in screenshots and screen recordings like any other. Windows only; it needs Python with tkinter (`pythonPath` when python is not on PATH).
+Only the user sees it: screen recorders, screenshots and screen sharing leave the note out, so nothing has to be hidden before recording. Set `overlayInRecordings: true` to have it captured like any other window (on Windows older than 10 2004 it always is). Windows only; it needs Python with tkinter (`pythonPath` when python is not on PATH).
 
 When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
 
@@ -173,6 +173,7 @@ tabharbor doctor [--prune]       check Chrome, configured browsers, daemon; list
   "loadWaitSeconds": 10,
   "ffmpegPath": null,
   "pythonPath": null,
+  "overlayInRecordings": false,
   "isolated": { "headless": true, "proxy": "127.0.0.1:8080", "proxyBypassList": "<-loopback>" },
   "blockedSites": ["mybank.com"],
   "allowTakeover": true,

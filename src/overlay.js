@@ -4,6 +4,7 @@
 // The note is a separate window (overlay.py), not part of the page: nothing is injected, the page cannot see or
 // change it, and it neither takes focus nor catches clicks. It follows its element as the page scrolls and hides
 // while the tab is not the visible one. One note exists at a time; it goes when the tab is closed or released.
+// Only the user sees it: screen recordings, screenshots and screen sharing leave it out (config: overlayInRecordings).
 // Windows only; needs Python with tkinter (config: pythonPath).
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -60,7 +61,7 @@ function start(cfg) {
   if (process.platform !== 'win32') return Promise.reject(new Err('overlay_unavailable', 'The overlay is only implemented on Windows.'));
   return new Promise((resolve, reject) => {
     const cmd = cfg.pythonPath || 'python';
-    const p = spawn(cmd, [SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });   // hides python's console, not the note
+    const p = spawn(cmd, cfg.overlayInRecordings ? [SCRIPT, '--in-recordings'] : [SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });   // hides python's console, not the note
     let err = '';
     const fail = (why) => { clearTimeout(timer); p.kill(); reject(new Err('overlay_unavailable', `The overlay window could not be started: ${why}. It needs Python with tkinter; set "pythonPath" in the config if python is not on PATH.`)); };
     const timer = setTimeout(() => fail('no answer within 10 s'), 10000);

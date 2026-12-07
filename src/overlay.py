@@ -1,6 +1,7 @@
 """The window behind the overlay tool (see overlay.js): a note on the user's screen, on top of every window.
 
 It never takes keyboard focus and lets mouse clicks through, so the user keeps typing in the page under it.
+It is left out of screen recordings and screenshots unless started with --in-recordings.
 One JSON object per line arrives on stdin: {"text": "...", "geo": {...}} shows the note, {"text": ""} hides it.
 geo is the anchor as the page measured it; it is turned into screen pixels here, where the display scale is known.
 The window closes when stdin does, so it can never outlive the daemon.
@@ -29,6 +30,10 @@ label.pack(fill="both", expand=True, padx=2, pady=2)
 root.update_idletasks()
 hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | CLICK_THROUGH_NO_FOCUS)
+# The note is for the user's eyes only: screen recorders, screenshots and screen sharing do not get it
+# (WDA_EXCLUDEFROMCAPTURE, Windows 10 2004 and later; on older Windows the call fails and the note is captured).
+if "--in-recordings" not in sys.argv:
+    user32.SetWindowDisplayAffinity(hwnd, 0x11)
 
 
 def clamp(v, lo, hi):
