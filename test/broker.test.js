@@ -902,6 +902,16 @@ test('handoff: the user gets the tab with a note, the task waits and may only lo
   await call(2, 'release', { lease: iso });
 });
 
+test('overlay: needs text, clearing nothing is not an error, and a headless tab is refused', async () => {
+  const l = await acquire(1, 'overlay', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/form` });
+  await assert.rejects(call(1, 'overlay', { lease: l }), rejectsWith('bad_args'));
+  assert.match(await call(1, 'overlay', { lease: l, clear: true }), /nothing to remove/);
+  // The isolated browser is headless: nobody could see the note. (Shown for real only with TH_HEADED, by hand.)
+  if (!process.env.TH_HEADED) await assert.rejects(call(1, 'overlay', { lease: l, text: 'a hint' }), rejectsWith('bad_args'));
+  await call(1, 'release', { lease: l });
+});
+
 test('a task confined to a scope may still blank its tab or open a local file', async () => {
   const l = await acquire(1, 'scoped-blank', { allowedSites: ['127.0.0.1'] });
   await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=s` });

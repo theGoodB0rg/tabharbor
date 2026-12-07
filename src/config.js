@@ -50,6 +50,7 @@ const DEFAULTS = {
   notifyOnHandoff: true,   // a desktop notification when a task hands a tab to the user (Windows)
   handoffMaxMinutes: 60,   // a lease waiting on the user is not reclaimed for idleness for up to this long
   ffmpegPath: null,        // for the record tool; default: ffmpeg on PATH
+  pythonPath: null,        // for the overlay tool; default: python on PATH
   isolated: { headless: true, proxy: null, proxyBypassList: null },
                            // proxy: default upstream proxy for isolated contexts, e.g. "127.0.0.1:8080" (Caido) so an
                            // agent's browser traffic is captured/replayable/scope-checked. Isolated only; the user's

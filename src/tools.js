@@ -9,6 +9,7 @@ import * as extras from './extras.js';
 import { download, saveIfFile } from './download.js';
 import { handoff } from './handoff.js';
 import { record } from './record.js';
+import { overlay } from './overlay.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 import { explainWrite } from './writeguard.js';
 
@@ -78,6 +79,8 @@ export const TOOLS = [
   { name: 'handoff', on: 'tab', description: 'Hand your tab to the user for a step only they can do (a captcha, a sign-in, an approval, details you must not know) and wait. The tab comes to the front with a note showing ask, and the user gets a desktop notification. Ends when the user presses Done (or declines) in the note, or when text, selector or url (as in wait) is reached. After minutes (default 4) it returns "still waiting": call it again to keep waiting. Until it ends, your actions on the tab are refused; cancel:true takes it back.',
     params: { ask: { ...S, description: 'What the user should do, in a sentence or two.' }, text: S, selector: S, url: S, gone: B, minutes: { ...N, description: 'How long this call waits before returning "still waiting" (default 4, at most 10).' }, cancel: B },
     aliases: { message: 'ask', prompt: 'ask', instructions: 'ask' }, run: (t, p, cfg, lease) => handoff(t, p, cfg, lease) },
+  { name: 'overlay', on: 'tab', args: ['text'], description: 'Show the user a short note on their screen, just below an element of your tab (default: the field that has focus), while they work in the page themselves. It is a separate window, not part of the page: nothing is injected, and it takes neither focus nor clicks. It follows the element and hides while the tab is not visible. One note at a time: call again to replace it, clear:true to remove it. Windows only.',
+    params: { text: { ...S, description: 'The note: a few short lines.' }, target: { ...TARGET, description: `Element to place the note under. ${TARGET.description}` }, clear: B }, aliases: { note: 'text', message: 'text' }, run: (t, p, cfg) => overlay(t, p, cfg) },
   { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S }, aliases: { expression: 'js', code: 'js', script: 'js' },
     run: async (t, p) => toText(await t.evaluate(p.js)) },
   { name: 'screenshot', on: 'tab', args: ['path'], description: 'Capture the tab as PNG. With "path" it is saved to that file; otherwise the image is returned.', params: { path: S, fullPage: B },
@@ -119,7 +122,7 @@ export const TOOLS = [
 // cost. The CLI and the daemon always accept every tool.
 export const PACKS = {
   core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'handoff', 'eval', 'screenshot', 'report_problem'],
-  page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog'],
+  page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog', 'overlay'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
   share: ['tabs_all', 'tab_take', 'activity'],
   device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf', 'record'],
@@ -136,7 +139,7 @@ export const TOOL = new Map(TOOLS.map((t) => [t.name, t]));
 
 // What goes into the shared activity log. Only actions that change something, and never what was typed:
 // other agents need to know that a form was filled, not the password that went into it.
-const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval', 'record']);
+const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval', 'record', 'overlay']);
 const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot', 'request', 'cookies']);
 // Tools that reach the network under their own URL, so scope and rate limits apply to them.
 const NETWORKING = new Set(['navigate', 'tab_open', 'reload', 'request', 'tab_take']);

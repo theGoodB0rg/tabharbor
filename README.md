@@ -75,7 +75,7 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Group | Tools |
 |---|---|
 | Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease; a tab still handed off is always left open) |
-| Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below) |
+| Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below), `overlay` (a note on the user's screen below the field they are in, while they work in the page themselves; see below) |
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
@@ -103,6 +103,17 @@ Some steps need the person: a captcha, a sign-in, an approval, details the agent
 
 The note lives in an isolated world inside a closed shadow root and counts only real clicks, so the page cannot press Done itself. What the user types goes to the site, never to the agent or the log. The headless isolated browser refuses handoff, since nobody could see it.
 
+### Notes for the user while they work
+
+When the user does the work in the page and the agent reads along (hints for a form, a checklist, the next step), `overlay { text: "..." }` puts a short note on their screen just below the field that has focus, or below `target`:
+
+- it is a separate always-on-top window, not part of the page: nothing is injected, and the page cannot see or change it;
+- it takes neither keyboard focus nor clicks, so typing in the page is never interrupted;
+- it follows its element as the page scrolls, stays inside the page's viewport, and hides while the tab is not the visible one;
+- one note exists at a time. Calling `overlay` again replaces it, `clear: true` removes it, and it goes when the tab is closed or the lease ends.
+
+It is an ordinary window, so it appears in screenshots and screen recordings like any other. Windows only; it needs Python with tkinter (`pythonPath` when python is not on PATH).
+
 When a click does not do what was expected: `click` already refuses with `obscured` if something sits on top of the element. `inspect` then shows why and lists the alternatives (`via: "js"`, `via: "keyboard"`, direct navigation for links, form submit).
 
 ### Keeping context small
@@ -112,7 +123,7 @@ Tool definitions take up context in every agent session, so the MCP server lists
 | Pack | Tools |
 |---|---|
 | `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `handoff`, `eval`, `screenshot`, `report_problem` |
-| `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog` |
+| `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog`, `overlay` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
 | `share` | `tabs_all`, `tab_take`, `activity` |
 | `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf`, `record` |
@@ -161,6 +172,7 @@ tabharbor doctor [--prune]       check Chrome, configured browsers, daemon; list
   "commandTimeoutSeconds": 30,
   "loadWaitSeconds": 10,
   "ffmpegPath": null,
+  "pythonPath": null,
   "isolated": { "headless": true, "proxy": "127.0.0.1:8080", "proxyBypassList": "<-loopback>" },
   "blockedSites": ["mybank.com"],
   "allowTakeover": true,
@@ -286,6 +298,7 @@ src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
 src/intercept.js   the one request interceptor per tab: the lease's route rules and header, files arriving
 src/download.js    save files with a tab's login, re-checking policy at every redirect; show viewable ones
 src/handoff.js     hand a tab to the user for a step only they can do, and wait for them
+src/overlay.js     a note on the user's screen below an element of the tab; overlay.py is its window
 src/notify.js      Windows desktop notifications (no dependencies)
 src/writeguard.js  explain refused writes (Windows Controlled Folder Access, from the Defender log)
 src/record.js      video of a tab from the screencast, joined with ffmpeg
