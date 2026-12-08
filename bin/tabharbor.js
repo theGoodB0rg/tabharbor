@@ -25,6 +25,9 @@ const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, n
                                      (--idle-hours N also ends helpers idle that long that hold no lease)
   tabharbor evict <id-prefix|task>   reclaim a lease by hand and close its tabs
   tabharbor stop [--force]           stop the daemon (refused while tasks are active unless --force)
+  tabharbor upgrade [--force]        restart the daemon onto the code on disk now, keeping every lease and tab.
+                                     It does this by itself when its code changes, at a moment nothing is lost;
+                                     --force does not wait for that (tab settings such as emulate are reset)
 
 Agent commands (the same tools the MCP server exposes):
   tabharbor acquire <task> [--browser <name>|isolated] [--owner-pid <pid>] [-q]
@@ -62,7 +65,7 @@ function parseArgs(tool, argv) {
     const type = tool?.params[key]?.type;
     if (tool && !type) fail(`Unknown option ${a} for ${tool.name}. Its options: tabharbor help ${tool.name}`);
     if (type === 'boolean') params[key] = true;
-    else if (type === 'array') { params[key] = []; while (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) params[key].push(argv[++i]); }
+    else if (type === 'array') { params[key] = []; while (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) params[key].push(item(tool.params[key], argv[++i])); }
     else { const v = argv[++i]; if (v === undefined) fail(`${a} needs a value`); params[key] = type === 'number' ? Number(v) : v; }
   }
   const names = tool?.args || [];
@@ -70,7 +73,7 @@ function parseArgs(tool, argv) {
     const key = names[Math.min(i, names.length - 1)];
     if (!key) fail(`${tool.name} takes no positional arguments`);
     const type = tool.params[key].type;
-    if (type === 'array') (params[key] ||= []).push(v);
+    if (type === 'array') (params[key] ||= []).push(item(tool.params[key], v));
     else if (i >= names.length) fail(`Too many arguments for ${tool.name}`);
     else params[key] = type === 'number' ? Number(v) : v;
   });
@@ -78,13 +81,20 @@ function parseArgs(tool, argv) {
 }
 
 function fail(msg, code = 1) { console.error(msg); process.exit(code); }
+/** One value of an array option, typed from the schema: numbers as numbers, objects as JSON ('{"match":"…","text":"…"}'). */
+function item(spec, v) {
+  const type = spec.items?.type;
+  if (type === 'number') return Number(v);
+  if (type !== 'object') return v;
+  try { return JSON.parse(v); } catch { fail(`Each value of this option must be JSON, like '{"match":"…","text":"…"}'. Got: ${v}`); }
+}
 
 async function main() {
   if (cmd === 'help' && rest[0]) { const t = TOOL.get(rest[0]); return t ? console.log(toolHelp(t)) : fail(`No tool "${rest[0]}". Run: tabharbor help`); }
   if (TOOL.has(cmd) && (rest.includes('--help') || rest.includes('-h'))) return console.log(toolHelp(TOOL.get(cmd)));
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') return console.log(HELP);
   if (cmd === '--version' || cmd === 'version') return console.log(pkg.version);
-  if (cmd === 'daemon') return (await import('../src/daemon.js')).runDaemon();
+  if (cmd === 'daemon') return (await import('../src/daemon.js')).runDaemon({ selftest: rest.includes('--selftest') });
   if (cmd === 'mcp') return (await import('../src/mcp.js')).runMcp(pkg.version, rest.includes('--tools') ? rest[rest.indexOf('--tools') + 1] : undefined);
   if (cmd === 'doctor') return doctor();
   if (cmd === 'problems') return console.log(fs.existsSync(PROBLEMS_FILE) ? fs.readFileSync(PROBLEMS_FILE, 'utf8') : 'no problems reported');
@@ -94,7 +104,7 @@ async function main() {
     return console.log(Audit.read(AUDIT_FILE, { n: Number(opt('-n')) || 50, task: opt('--task') }));
   }
 
-  if (cmd === 'status' || cmd === 'stop' || cmd === 'evict') {
+  if (cmd === 'status' || cmd === 'stop' || cmd === 'evict' || cmd === 'upgrade') {
     const c = await Client.connect(false).catch(() => null);
     if (!c) return console.log('daemon: not running (it starts automatically on first use)');
     const r = await c.call(cmd, { force: rest.includes('--force'), match: rest[0] });
@@ -125,6 +135,8 @@ const dur = (s) => (s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `$
 
 function printStatus(s) {
   console.log(`daemon: pid ${s.pid}, up ${s.uptimeSeconds}s`);
+  const c = s.code;
+  if (c) console.log(`code: ${c.running}${!c.pending ? ' (up to date)' : c.broken ? `, new code ${c.onDisk} does not load (see daemon.log)` : `, new code ${c.onDisk} loads ${c.waiting ? `when this is over: ${c.waiting}` : 'within seconds'}`}`);
   for (const b of s.browsers) console.log(`browser ${b.name}: ${b.connected ? 'connected' : 'not connected'}`);
   if (!s.leases.length) return console.log('leases: none');
   for (const l of s.leases) {

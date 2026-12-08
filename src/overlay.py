@@ -2,7 +2,8 @@
 
 It never takes keyboard focus and lets mouse clicks through, so the user keeps typing in the page under it.
 It is left out of screen recordings and screenshots unless started with --in-recordings.
-One JSON object per line arrives on stdin: {"text": "...", "geo": {...}} shows the note, {"text": ""} hides it.
+One JSON object per line arrives on stdin: {"text": "...", "geo": {...}} shows the note, {"text": ""} hides it;
+"compact": true makes it a small one-line status, as wide as its text.
 geo is the anchor as the page measured it; it is turned into screen pixels here, where the display scale is known.
 The window closes when stdin does, so it can never outlive the daemon.
 """
@@ -40,15 +41,21 @@ def clamp(v, lo, hi):
     return int(max(lo, min(v, hi)))
 
 
-def show(text, g):
+def show(text, g, compact=False):
     dpr = g["dpr"]
     zoom = dpr / SCALE
     border = max((g["ow"] - g["iw"] * zoom) / 2, 0)           # the window's side frame, in the screen's own units
     vx, vy = (g["sx"] + border) * SCALE, (g["sy"] + g["oh"] - g["ih"] * zoom - border) * SCALE
     vw, vh = g["iw"] * dpr, g["ih"] * dpr                     # the page's viewport, in screen pixels
     anchored = g.get("left") is not None
-    w = clamp(g["width"] * dpr if anchored else 520 * SCALE, 320 * SCALE, min(720 * SCALE, vw - 2 * MARGIN))
-    label.configure(text=text, wraplength=w - 26)
+    label.configure(font=("Segoe UI", 9 if compact else 11))
+    if compact:                                               # a one-line status: as wide as its text
+        label.configure(text=text, wraplength=0)
+        root.update_idletasks()
+        w = int(min(label.winfo_reqwidth() + 4, vw - 2 * MARGIN))
+    else:
+        w = clamp(g["width"] * dpr if anchored else 520 * SCALE, 320 * SCALE, min(720 * SCALE, vw - 2 * MARGIN))
+        label.configure(text=text, wraplength=w - 26)
     root.update_idletasks()
     h = label.winfo_reqheight() + 4
     x = vx + g["left"] * dpr if anchored else vx + MARGIN
@@ -74,7 +81,7 @@ def tick():
             if line is None:
                 return root.destroy()
             m = json.loads(line)
-            show(m["text"], m["geo"]) if m.get("text") else root.withdraw()
+            show(m["text"], m["geo"], m.get("compact", False)) if m.get("text") else root.withdraw()
     except queue.Empty:
         pass
     root.after(80, tick)

@@ -10,6 +10,7 @@ import { download, saveIfFile } from './download.js';
 import { handoff } from './handoff.js';
 import { record } from './record.js';
 import { overlay } from './overlay.js';
+import { watch } from './watch.js';
 import { AUDIT_FILE, PROBLEMS_FILE } from './config.js';
 import { explainWrite } from './writeguard.js';
 
@@ -19,6 +20,10 @@ const TAB = { tab: { ...S, description: 'Your tab (t1, t2…). Default: current.
 const TARGET = { ...S, description: 'Snapshot ref (e12) or selector: CSS, text=Save, button:has-text("Save"), "form >> nth=1".' };
 
 // `args` = positional order for the CLI. `on: 'tab'` handlers receive (tab, params); `on: 'lease'` receive (broker, lease, params).
+// `pins(params)`: true when the call leaves state on the tab's session that a daemon restart would drop, so restarts
+// wait for that tab to close. `queue: false`: runs beside the tab's other calls instead of after them (a long wait
+// that only reads). `interruptible`: a restart may answer it with "retry"; the client repeats it on the new daemon.
+const PINS = (p) => !(p.reset || p.clear || p.remove || p.offline === false);
 export const TOOLS = [
   { name: 'acquire', on: 'broker', args: ['task'], required: ['task'],
     description: 'Start a browser task. Returns a lease that owns its own tabs. Default is the user\'s logged-in Chrome; browser "isolated" gives a clean one. Always release when done.',
@@ -62,7 +67,7 @@ export const TOOLS = [
     params: { level: { ...S, description: 'Only this level, e.g. error, warning, log.' }, filter: S, limit: N, clear: B }, run: (t, p) => t.dev.console(p) },
   { name: 'network', on: 'tab', args: ['id'], description: 'DevTools network log for this tab. Without id: recent requests (status, method, type, size, URL). With id (e.g. r12): that request\'s headers, body sent, and response body.',
     params: { id: S, filter: { ...S, description: 'Substring of URL, type (xhr, fetch, document…), method or status.' }, failed: { ...B, description: 'Only failed requests and 4xx/5xx.' }, limit: N }, run: (t, p, cfg) => t.dev.network(p, cfg) },
-  { name: 'inject', on: 'tab', args: ['js'], description: 'Inject JavaScript that runs now and again before every future page load in this tab (use eval for a one-off). remove:true clears injected scripts.',
+  { name: 'inject', on: 'tab', pins: PINS, args: ['js'], description: 'Inject JavaScript that runs now and again before every future page load in this tab (use eval for a one-off). remove:true clears injected scripts.',
     params: { js: S, remove: B }, run: (t, p) => t.dev.inject(p) },
   { name: 'audit', on: 'tab', description: 'Structural accessibility check of the page: unnamed controls, missing alt text, heading order, duplicate ids, elements that are clickable but not keyboard reachable. Does not check colour contrast.',
     params: {}, run: (t) => t.audit() },
@@ -79,8 +84,11 @@ export const TOOLS = [
   { name: 'handoff', on: 'tab', description: 'Hand your tab to the user for a step only they can do (a captcha, a sign-in, an approval, details you must not know) and wait. The tab comes to the front with a note showing ask, and the user gets a desktop notification. Ends when the user presses Done (or declines) in the note, or when text, selector or url (as in wait) is reached. After minutes (default 4) it returns "still waiting": call it again to keep waiting. Until it ends, your actions on the tab are refused; cancel:true takes it back.',
     params: { ask: { ...S, description: 'What the user should do, in a sentence or two.' }, text: S, selector: S, url: S, gone: B, minutes: { ...N, description: 'How long this call waits before returning "still waiting" (default 4, at most 10).' }, cancel: B },
     aliases: { message: 'ask', prompt: 'ask', instructions: 'ask' }, run: (t, p, cfg, lease) => handoff(t, p, cfg, lease) },
-  { name: 'overlay', on: 'tab', args: ['text'], description: 'Show the user a short note on their screen, just below an element of your tab (default: the field that has focus), while they work in the page themselves. It is a separate window, not part of the page: nothing is injected, and it takes neither focus nor clicks. It follows the element and hides while the tab is not visible. One note at a time: call again to replace it, clear:true to remove it. Windows only.',
-    params: { text: { ...S, description: 'The note: a few short lines.' }, target: { ...TARGET, description: `Element to place the note under. ${TARGET.description}` }, clear: B }, aliases: { note: 'text', message: 'text' }, run: (t, p, cfg) => overlay(t, p, cfg) },
+  { name: 'overlay', on: 'tab', args: ['text'], description: 'Show the user a short note on their screen, just below the field they are in (or below target), while they work in the page themselves. With rules, the note shown is the one whose match is part of the question the user is in, so notes can be prepared for every question, or added one by one as a page reveals them: rules add to those already set. It is a separate window, not part of the page: nothing is injected, and it takes neither focus nor clicks. It follows the field and hides while the tab is not visible. clear:true removes it. Windows only.',
+    params: { text: { ...S, description: 'The note: a few short lines. With rules: shown when no rule matches.' }, rules: { type: 'array', items: { type: 'object', properties: { match: S, text: S }, required: ['match', 'text'] }, description: 'Notes per question: [{ match: part of a question\'s text or /regex/, text: the note }].' }, target: { ...TARGET, description: `Element to place the note under. ${TARGET.description}` }, clear: B }, aliases: { note: 'text', message: 'text' }, run: (t, p, cfg) => overlay(t, p, cfg) },
+  { name: 'watch', on: 'tab', queue: false, interruptible: true, description: 'Follow the user while they work in this tab themselves (a test, a long form), and return as soon as something happens: they move to another field (with the question it belongs to and its word count), a new question appears, the page timer passes an alertAt point, the page sends a form (method, path and status), the tab navigates, or it is closed (with the last form sent). Returns "no change" after timeoutMs (default 60000) if nothing happened; call again to keep following, nothing is missed in between. The user sees a small "following along" note, with the time left when timer is set. stop:true ends it.',
+    params: { timer: { ...S, description: 'CSS selector of the page\'s countdown (text like "29:35 remaining"), read on every tick.' }, alertAt: { type: 'array', items: N, description: 'Seconds left at which to report the timer, e.g. [1200, 300, 60].' }, timeoutMs: { ...N, description: 'How long to wait for something to happen (default 60000, at most 600000).' }, stop: B },
+    run: (t, p, cfg) => watch(t, p, cfg) },
   { name: 'eval', on: 'tab', args: ['js'], required: ['js'], description: 'Run JavaScript in the page and return its result. A uniform array of flat records comes back as compact rows; other values as JSON.', params: { js: S }, aliases: { expression: 'js', code: 'js', script: 'js' },
     run: async (t, p) => toText(await t.evaluate(p.js)) },
   { name: 'screenshot', on: 'tab', args: ['path'], description: 'Capture the tab as PNG. With "path" it is saved to that file; otherwise the image is returned.', params: { path: S, fullPage: B },
@@ -97,11 +105,11 @@ export const TOOLS = [
     run: (t, p) => t.answerDialog(p.action === 'accept', p.text) },
 
   // device pack: make the page behave as another device or environment.
-  { name: 'emulate', on: 'tab', description: 'Emulate a device or custom viewport for this tab. Pass a device (iphone-15, pixel-8, ipad, desktop) or width+height; reset:true restores the real device.',
+  { name: 'emulate', on: 'tab', pins: PINS, description: 'Emulate a device or custom viewport for this tab. Pass a device (iphone-15, pixel-8, ipad, desktop) or width+height; reset:true restores the real device.',
     params: { device: S, width: N, height: N, deviceScaleFactor: N, mobile: B, userAgent: S, reset: B }, run: (t, p) => extras.emulate(t, p) },
-  { name: 'geolocation', on: 'tab', description: 'Override the tab\'s geolocation, or clear it.', params: { latitude: N, longitude: N, accuracy: N, clear: B }, run: (t, p) => extras.geolocation(t, p) },
-  { name: 'timezone', on: 'tab', args: ['timezone'], description: 'Override the tab\'s timezone (IANA id, e.g. "Asia/Tokyo").', params: { timezone: S }, run: (t, p) => extras.timezone(t, p) },
-  { name: 'offline', on: 'tab', description: 'Put the tab offline (or back online with offline:false).', params: { offline: B }, run: (t, p) => extras.offline(t, p) },
+  { name: 'geolocation', on: 'tab', pins: PINS, description: 'Override the tab\'s geolocation, or clear it.', params: { latitude: N, longitude: N, accuracy: N, clear: B }, run: (t, p) => extras.geolocation(t, p) },
+  { name: 'timezone', on: 'tab', pins: PINS, args: ['timezone'], description: 'Override the tab\'s timezone (IANA id, e.g. "Asia/Tokyo").', params: { timezone: S }, run: (t, p) => extras.timezone(t, p) },
+  { name: 'offline', on: 'tab', pins: PINS, description: 'Put the tab offline (or back online with offline:false).', params: { offline: B }, run: (t, p) => extras.offline(t, p) },
   { name: 'pdf', on: 'tab', args: ['path'], description: 'Print the page to a PDF file (absolute path).', params: { path: S, landscape: B }, run: (t, p) => extras.pdf(t, p) },
   { name: 'record', on: 'tab', args: ['action', 'path'], required: ['action'], description: 'Record a video of the tab: action "start", act on the page, then "stop" with an absolute path ending .mp4, .webm or .gif ("cancel" discards). Needs ffmpeg.',
     params: { action: { ...S, enum: ['start', 'stop', 'cancel'] }, path: S, maxSeconds: { ...N, description: 'Stop capturing after this long (default 300).' } }, run: (t, p, cfg) => record(t, p, cfg) },
@@ -122,7 +130,7 @@ export const TOOLS = [
 // cost. The CLI and the daemon always accept every tool.
 export const PACKS = {
   core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'handoff', 'eval', 'screenshot', 'report_problem'],
-  page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog', 'overlay'],
+  page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog', 'overlay', 'watch'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
   share: ['tabs_all', 'tab_take', 'activity'],
   device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf', 'record'],
@@ -139,7 +147,7 @@ export const TOOL = new Map(TOOLS.map((t) => [t.name, t]));
 
 // What goes into the shared activity log. Only actions that change something, and never what was typed:
 // other agents need to know that a form was filled, not the password that went into it.
-const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval', 'record', 'overlay']);
+const READ_ONLY = new Set(['tab_list', 'tabs_all', 'snapshot', 'text', 'screenshot', 'inspect', 'audit', 'console', 'network', 'wait', 'hover', 'scroll', 'tab_select', 'eval', 'record', 'overlay', 'watch']);
 const DATA_ONLY = new Set(['eval', 'text', 'console', 'network', 'screenshot', 'request', 'cookies']);
 // Tools that reach the network under their own URL, so scope and rate limits apply to them.
 const NETWORKING = new Set(['navigate', 'tab_open', 'reload', 'request', 'tab_take']);
@@ -258,7 +266,9 @@ async function execute(broker, connId, name, params, seen) {
       if (tab.handoff && name !== 'handoff' && !READ_ONLY.has(name)) throw new Err('with_user', `${seen.tabName} is with the user (handoff: "${tab.handoff.ask}"), so ${name} is refused until they finish. Call handoff to wait for them, or handoff with cancel:true to take the tab back.`);
       // A tab that has ended up on a blocked or out-of-scope site can only be navigated away from.
       if (name !== 'navigate' && name !== 'back') { checkUrl(broker.cfg, tab.url, 'act on'); checkScope(lease, tab.url, 'act on'); }
-      out = await tab.run(() => tool.run(tab, params, broker.cfg, lease)).catch((e) => { throw explainWrite(timedOut(e, name, tab)); });
+      const go = () => tool.run(tab, params, broker.cfg, lease);
+      out = await (tool.queue === false ? go() : tab.run(go)).catch((e) => { throw explainWrite(timedOut(e, name, tab)); });
+      if (tool.pins) tool.pins(params) ? tab.pinned.add(name) : tab.pinned.delete(name);
     }
     const res = typeof out === 'string' ? { text: out } : out;
     if (!READ_ONLY.has(name)) broker.record(lease, describe(name, params, tab));

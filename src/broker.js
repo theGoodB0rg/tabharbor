@@ -10,7 +10,9 @@ import { Interceptor } from './intercept.js';
 import { saveIfFile } from './download.js';
 import { endHandoff } from './handoff.js';
 import { Err } from './errors.js';
-import { AUDIT_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
+import { AUDIT_FILE, HANDOVER_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
+import { Watcher } from './watch.js';
+import { overlay, saveNote } from './overlay.js';
 import { Audit } from './audit.js';
 import { checkUrl, parseHeader, normalizeProxy } from './policy.js';
 
@@ -22,6 +24,8 @@ export class Broker {
   #orphans = {};               // browser name -> targetIds left behind by a previous daemon
   #isolated = null;
   #ended = new Map();          // leaseId -> { task, reason, at }: recent leases, so a late call learns why its lease is gone
+  #tokens = new Map();         // connId -> the client's token: how a client is recognised again after a handover
+  #handover = null;            // leases and tabs a predecessor handed over, until restore() takes them back
   #timer;
 
   constructor(cfg, log = () => {}) {
@@ -30,6 +34,7 @@ export class Broker {
     this.audit = new Audit(AUDIT_FILE);
     for (const [name, b] of Object.entries(cfg.browsers)) this.#browsers.set(name, new Browser(name, b, cfg));
     this.#recover();
+    this.#loadHandover();
     this.#timer = setInterval(() => this.#reap(), 5000);
     this.#timer.unref();
   }
@@ -52,6 +57,7 @@ export class Broker {
     const ttlMin = Math.min(asked, this.cfg.maxLeaseTtlMinutes);
     const lease = {
       id: randomBytes(9).toString('base64url'), task: task.slice(0, 80), browser: name, connId, ownerPid: Number(ownerPid) || null,
+      client: connId !== null ? this.#tokens.get(connId) ?? null : null, awaitingUntil: null,
       ttlMs: ttlMin * 60000, ttlCapped: asked > ttlMin, created: Date.now(), used: Date.now(), endsAt: Date.now() + this.cfg.maxLeaseHours * 3600000,
       tabs: new Map(), current: null, seq: 0, notes: [], contextId: null, busy: 0, profile: null, profileLabel: null,
       // Optional per-task scope: confine to these hosts, cap request rate, tag every request with a header.
@@ -116,7 +122,14 @@ export class Broker {
 
   /** A client process went away: everything it was holding is reclaimed. */
   clientGone(connId) {
+    this.#tokens.delete(connId);
     for (const l of [...this.leases.values()]) if (l.connId === connId) this.release(l.id, 'client disconnected').catch(() => {});
+  }
+
+  /** A client introduced itself. If it held leases before a handover, they are tied to its new connection. */
+  hello(connId, token) {
+    this.#tokens.set(connId, token);
+    for (const l of this.leases.values()) if (l.awaitingUntil && l.client === token) { l.connId = connId; l.awaitingUntil = null; }
   }
 
   lease(leaseId, connId) {
@@ -205,8 +218,7 @@ export class Broker {
   }
 
   /** @param {boolean} borrowed true for a tab the lease did not create (the human's): it is handed back, never closed. */
-  async #adopt(cdp, lease, targetId, borrowed = false) {
-    const name = `t${++lease.seq}`;
+  async #adopt(cdp, lease, targetId, borrowed = false, name = `t${++lease.seq}`) {
     this.#owned.set(targetId, { lease, name, borrowed });      // recorded before anything else so it can always be cleaned up
     this.#journal();
     try {
@@ -430,7 +442,8 @@ export class Broker {
     for (const l of [...this.leases.values()]) {
       // Waiting for the user is not idleness, up to handoffMaxMinutes: past that the agent is presumed gone.
       if (l.busy || [...l.tabs.values()].some((t) => t.handoff && now - t.handoff.started < this.cfg.handoffMaxMinutes * 60000)) { l.used = now; continue; }
-      if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
+      if (l.awaitingUntil && now > l.awaitingUntil) this.release(l.id, 'its agent did not reconnect after Tabharbor restarted').catch(() => {});
+      else if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
       else if (now > l.endsAt) this.release(l.id, `reached the maximum lease length of ${this.cfg.maxLeaseHours} h`).catch(() => {});
       else if (l.ownerPid && !pidAlive(l.ownerPid)) this.release(l.id, `owner process ${l.ownerPid} exited`).catch(() => {});
     }
@@ -480,6 +493,94 @@ export class Broker {
     if (!this.#isolated || [...this.leases.values()].some((l) => l.browser === 'isolated')) return;
     const iso = this.#isolated; this.#isolated = null;
     await iso.destroy();
+    this.#journal();
+  }
+
+  // ---- handing over to a successor (upgrade.js) -------------------------------------------------------------
+  /** Why a restart now would cost a task something, or null. Leases and tabs carry over; these do not: the isolated
+   *  browser (it closes with this process), a recording, a tab with the user, and settings in a tab's session. */
+  quiet() {
+    for (const l of this.leases.values()) {
+      if (l.browser === 'isolated') return `task "${l.task}" uses the isolated browser, which closes with the daemon`;
+      for (const [n, t] of l.tabs) {
+        if (t.recorder) return `task "${l.task}" is recording ${n}`;
+        if (t.handoff) return `task "${l.task}" has handed ${n} to the user`;
+        if (t.pinned.size) return `task "${l.task}" has set ${[...t.pinned].join(', ')} on ${n}, which a restart would undo`;
+      }
+    }
+    return null;
+  }
+
+  /** Calls that wait (watch) are answered "retry", so the client repeats them on the successor. */
+  interrupt() { for (const l of this.leases.values()) for (const t of l.tabs.values()) t.watcher?.interrupt(); }
+
+  /** Everything a successor needs to carry every lease on. Forced, the isolated leases end here (they cannot move). */
+  async handoverState(force) {
+    if (force) {
+      for (const l of [...this.leases.values()]) {
+        if (l.browser === 'isolated') { await this.release(l.id, 'Tabharbor restarted (forced) and the isolated browser closes with it'); continue; }
+        for (const [n, t] of l.tabs) if (t.handoff) { await endHandoff(t); l.notes.push(`Tabharbor restarted (forced), so the handoff of ${n} to the user ended. Hand it over again if it is still needed.`); }
+      }
+    }
+    const KEEP = ['id', 'task', 'browser', 'ownerPid', 'client', 'ttlMs', 'ttlCapped', 'created', 'used', 'endsAt', 'current', 'seq', 'notes', 'profile', 'profileLabel', 'allowed', 'rate', 'header', 'proxy', 'routes', 'gone'];
+    return {
+      at: Date.now(),
+      leases: [...this.leases.values()].map((l) => ({
+        ...Object.fromEntries(KEEP.map((k) => [k, l[k]])), bound: l.connId !== null || !!l.awaitingUntil, warned: [...(l.warned || [])],
+        tabs: [...l.tabs].map(([name, t]) => ({ name, targetId: t.targetId, borrowed: !!t.borrowed, pinned: [...t.pinned], watch: t.watcher?.save() ?? null, note: saveNote(t) })),
+      })),
+    };
+  }
+
+  /** Let go of every tab without closing it, and of the browsers, so a successor can attach to the same tabs. */
+  async detachAll() {
+    clearInterval(this.#timer);
+    for (const l of this.leases.values()) {
+      const cdp = this.#browserOf(l)?.cdp;
+      for (const t of l.tabs.values()) {
+        t.dispose('Tabharbor is restarting');
+        await cdp?.send('Target.detachFromTarget', { sessionId: t.sessionId }, undefined, 3000).catch(() => {});
+      }
+    }
+    for (const b of this.#browsers.values()) b.disconnect();
+  }
+
+  /** Read a predecessor's handover. Its tabs are not orphans: they are taken back by restore(), not closed. */
+  #loadHandover() {
+    try { this.#handover = JSON.parse(fs.readFileSync(HANDOVER_FILE, 'utf8')); } catch { return; }
+    fs.rmSync(HANDOVER_FILE, { force: true });
+    const ids = new Set(this.#handover.leases.flatMap((l) => l.tabs.map((t) => t.targetId)));
+    for (const b of Object.keys(this.#orphans)) this.#orphans[b] = this.#orphans[b].filter((id) => !ids.has(id));
+  }
+
+  /** Take back the leases and tabs a predecessor handed over, under the same lease ids and tab names. A lease that
+   *  was tied to a client waits a minute for that client to reconnect (hello), else it is released. Never rejects. */
+  async restore() {
+    const h = this.#handover;
+    if (!h) return;
+    this.#handover = null;
+    for (const s of h.leases) {
+      const lease = { ...s, connId: null, awaitingUntil: s.bound && s.client ? Date.now() + 60000 : null, tabs: new Map(), warned: new Set(s.warned), busy: 0, contextId: null };
+      delete lease.bound;   // a lease of a client too old to send a token is not waited for: it lives on its ttl
+      this.leases.set(lease.id, lease);
+      try {
+        const cdp = await this.#connection(lease);
+        const live = new Set((await cdp.send('Target.getTargets')).targetInfos.map((t) => t.targetId));
+        for (const t of s.tabs) {
+          if (!live.has(t.targetId)) { (lease.gone ||= {})[t.name] = 'it was closed while Tabharbor restarted'; lease.notes.push(`Tab ${t.name} is gone: it was closed while Tabharbor restarted.`); continue; }
+          const { tab } = await this.#adopt(cdp, lease, t.targetId, t.borrowed, t.name);
+          if (t.pinned.length) lease.notes.push(`Tab ${t.name}: Tabharbor was restarted by force, so ${t.pinned.join(', ')} settings on it were reset. Set them again if you still need them.`);
+          if (t.watch) Watcher.restore(tab, t.watch, this.cfg);
+          if (t.note) await overlay(tab, t.note, this.cfg).catch(() => {});
+        }
+        if (lease.current && !lease.tabs.has(lease.current)) lease.current = null;
+        lease.notes.push('Tabharbor restarted to load new code. This lease and its tabs carried over; console and network logs start afresh.');
+        this.log(`restored lease ${lease.id} task="${lease.task}" with ${lease.tabs.size} tab(s) from the previous daemon`);
+      } catch (e) {
+        this.log(`restoring lease ${lease.id} failed: ${e.message}`);
+        lease.notes.push(`Tabharbor restarted and could not take back this lease's tabs (${e.message}).`);
+      }
+    }
     this.#journal();
   }
 

@@ -82,6 +82,8 @@ export class Tab {
   frameSinks = new Set();   // receivers of screencast frames (screenshot, record); frames are acknowledged once, here
   recorder = null;  // an active recording (record.js), if any
   overlay = null;   // the note shown to the user below an element of this tab (overlay.js), if any
+  watcher = null;   // follows what the user does in this tab (watch.js), once a task or the overlay asked for it
+  pinned = new Set();   // tools that set state on this tab's session which a daemon restart would drop (emulate, inject…)
   viewport = null;  // device metrics set by emulate; re-applied after anything that resizes the tab
   gone = null;      // null while alive, otherwise the reason string
   acted = false;    // set once the current call has sent something that acts on the page (reset per call by tools.js)
@@ -166,6 +168,7 @@ export class Tab {
   dispose(reason) {
     this.gone ||= reason;
     this.recorder?.discard();
+    this.watcher?.stop(reason);
     this.overlay?.end();
     for (const [ev, fn] of this.#listeners) this.#cdp.off(ev, fn);
     this.#listeners = [];

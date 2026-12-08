@@ -3,7 +3,7 @@
 // every lease the agent held. That is the crash-cleanup path, and it needs no cooperation from the agent.
 import readline from 'node:readline';
 import { Client } from './client.js';
-import { PACKS, TOOLS, TOOL } from './tools.js';
+import { PACKS, TOOLS } from './tools.js';
 import { NAME } from './config.js';
 
 const INSTRUCTIONS = 'Shared browser access for concurrent agents. Workflow: acquire (get a lease) → tab_open → snapshot/click/fill/… → release. '
@@ -37,14 +37,9 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
   if (unknown.length) { console.error(`Unknown tool pack: ${unknown.join(', ')}. Packs: ${Object.keys(PACKS).join(', ')}, all`); process.exit(1); }
   const listed = TOOLS.filter((t) => wanted.has('all') || wanted.has(t.pack) || t.pack === 'core');
   const hidden = TOOLS.filter((t) => !listed.includes(t));
+  // One client for the life of this helper: it reconnects by itself and keeps its token across daemon restarts.
   let client = null;
-  const daemon = async () => {
-    if (!client || client.closed) {
-      client = await Client.connect();
-      client.call('hello', { pid: process.pid, ppid: process.ppid, kind: 'mcp' }).catch(() => {});
-    }
-    return client;
-  };
+  const daemon = async () => (client ||= await Client.connect(true, { kind: 'mcp' }));
   const write = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 
   const handlers = {
@@ -62,7 +57,8 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
         if (!args.tool) return { content: [{ type: 'text', text: catalogue(hidden) }] };
         name = args.tool; args = args.args || {};
       }
-      if (!TOOL.has(name)) return fail(`unknown_tool: ${name}`);
+      // A tool this helper does not know may still exist: the daemon may run newer code than this long-lived helper
+      // (it upgrades itself; the helper lives as long as its agent). The daemon is the judge of what exists.
       try {
         const r = await (await daemon()).call(name, args);
         const content = [{ type: 'text', text: r.text }];

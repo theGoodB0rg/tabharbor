@@ -56,6 +56,12 @@ const PAGES = {
   '/menu': () => `<title>menu</title><button id="new" onclick="setTimeout(() => document.getElementById('m').hidden = false, 400)">New</button>
     <div role="menu" hidden></div><div role="menu" id="m" hidden><div role="menuitem" tabindex="0">Folder</div><div role="menuitem" tabindex="0">File upload</div></div>
     <button id="inert">Does nothing</button><input id="field" aria-label="Field">`,
+  // A timed test: questions in fieldsets, a countdown, a second question revealed later, and a submit that POSTs.
+  '/quiz': () => `<title>quiz</title><div id="timer">00:04 remaining</div>
+    <form id="f"><fieldset><legend>1. First question</legend><textarea id="a1"></textarea></fieldset></form>
+    <button id="send" onclick="fetch('/api', { method: 'POST', body: 'answers' })">Submit</button>
+    <script>let left = 4; const t = setInterval(() => { left = Math.max(0, left - 1); document.getElementById('timer').textContent = '00:0' + left + ' remaining'; if (!left) clearInterval(t); }, 1000);
+    setTimeout(() => document.getElementById('f').insertAdjacentHTML('beforeend', '<fieldset><legend>2. Second question</legend><textarea id="a2"></textarea></fieldset>'), 1500);</script>`,
   // A page whose load event never fires (an image that never arrives), like a mail app's long polling.
   '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };

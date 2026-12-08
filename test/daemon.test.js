@@ -9,7 +9,8 @@ import { after, before, test } from 'node:test';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'tabharbor.js');
 const HOME = process.env.TABHARBOR_HOME;
-fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ defaultBrowser: 'd', browsers: { d: { userDataDir: profileDir('d'), args: CHROME_ARGS } } }));
+// pythonPath: no overlay window pops up on the machine running the tests (watch shows one to the user).
+fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ defaultBrowser: 'd', pythonPath: 'no-such-python', browsers: { d: { userDataDir: profileDir('d'), args: CHROME_ARGS } } }));
 
 const cli = (...args) => new Promise((resolve) => execFile(process.execPath, [BIN, ...args], (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout.trim(), err: stderr.trim() })));
 const ok = async (...args) => { const r = await cli(...args); assert.equal(r.code, 0, `tabharbor ${args.join(' ')} failed: ${r.err}`); return r.out; };
@@ -103,6 +104,59 @@ test('a daemon crash leaves no orphan tabs: the next daemon closes them', async 
   const stale = await cli('tab_list', '--lease', lease);
   assert.match(stale.err, /^no_lease/, 'the old lease is dead, explicitly');
   await ok('release', '--lease', fresh);
+});
+
+test('upgrade: a new daemon takes over every lease and tab; agents carry on without noticing', async (t) => {
+  const a = mcpClient();
+  t.after(() => a.proc.kill());
+  await a.tool('acquire', { task: 'mcp-upgrade' });
+  await a.tool('tab_open', { url: `${site.url}/quiz` });
+  assert.match((await a.tool('extra', { tool: 'watch', args: { timeoutMs: 1000 } })).text, /question: "1\. First question"/);
+  const cliLease = await ok('acquire', 'cli-upgrade', '-q');
+  await ok('tab_open', `${site.url}/page?id=kept`, '--lease', cliLease);
+  const before = await status();
+  // A watch that is waiting when the daemon hands over is repeated on the new one, and still returns normally.
+  const waiting = a.tool('extra', { tool: 'watch', args: { timeoutMs: 4000 } });
+  await sleep(300);
+  assert.match(await ok('upgrade'), /upgrading/);
+  const w = await waiting;
+  assert.ok(!w.isError, `watch across the handover failed: ${w.text}`);
+  assert.match(w.text, /Note: Tabharbor restarted to load new code/, 'the agent is told, with its next call');
+  const after = await status();
+  assert.notEqual(after.pid, before.pid, 'a new daemon runs');
+  assert.deepEqual(after.leases.map((l) => l.task).sort(), ['cli-upgrade', 'mcp-upgrade']);
+  assert.equal(after.leases.find((l) => l.task === 'mcp-upgrade').bound, 'client', 'the MCP agent has its lease back on its new connection');
+  const siteTabs = async () => (await o.pages()).filter((p) => p.url.startsWith(site.url)).length;
+  assert.equal(await siteTabs(), 2, 'no tab was closed or opened');
+  // Neither agent repeats anything: same tab names, same lease ids, and the MCP agent still passes no lease.
+  assert.equal((await a.tool('eval', { js: 'document.title' })).title, 'quiz');
+  assert.equal(await ok('eval', 'document.title', '--lease', cliLease, '--tab', 't1'), 'page kept');
+  const next = (await a.tool('tab_open', { url: `${site.url}/page?id=next` })).text;
+  assert.match(next, /^opened t2/, 'tab numbering carries on');
+  assert.doesNotMatch(next, /restarted/, 'and only once');
+  await a.tool('release'); await ok('release', '--lease', cliLease);
+  await until(async () => (await siteTabs()) === 0, 5000, 'tabs closed on release');
+});
+
+test('upgrade waits for state a restart would drop, unless forced; new code on disk is picked up by itself', async () => {
+  const lease = await ok('acquire', 'pinned', '-q');
+  await ok('tab_open', `${site.url}/page?id=pinned`, '--lease', lease);
+  await ok('emulate', '--device', 'phone', '--lease', lease);
+  const refused = await cli('upgrade');
+  assert.notEqual(refused.code, 0); assert.match(refused.err, /busy: Not now: task "pinned" has set emulate on t1/);
+  assert.match((await status()).code.running, /^[0-9a-f]{10}$/);
+  const pid = (await status()).pid;
+  const pidNow = async () => (await status().catch(() => ({}))).pid;
+  await ok('upgrade', '--force');
+  await until(async () => { const p = await pidNow(); return p && p !== pid; }, 15000, 'forced handover');
+  assert.match(await ok('tab_list', '--lease', lease), /emulate settings on it were reset/);
+  await ok('release', '--lease', lease);
+  // Changed code is noticed, left to settle, checked, and handed over to with nobody asking.
+  const quiet = await pidNow();
+  const file = path.join(path.dirname(BIN), '..', 'src', 'errors.js'), now = new Date();
+  fs.utimesSync(file, now, now);
+  await until(async () => { const p = await pidNow(); return p && p !== quiet; }, 30000, 'automatic upgrade');
+  assert.equal((await status()).code.pending, false);
 });
 
 test('stopping the daemon leaves the shared browser running', async () => {

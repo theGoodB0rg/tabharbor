@@ -102,8 +102,9 @@ export function checkArgs(tool, params) {
     const spec = tool.params[k];
     if (!spec) { if (k === 'detached') continue; throw new Err('bad_args', `${tool.name} has no parameter "${k}". It takes: ${Object.keys(tool.params).join(', ')}.`); }
     if (v === undefined || v === null) continue;
-    const ok = spec.type === 'array' ? Array.isArray(v) && v.every((x) => typeof x === 'string') : typeof v === spec.type;
-    if (!ok) throw new Err('bad_args', `${tool.name}: "${k}" must be ${spec.type === 'array' ? 'an array of strings' : `a ${spec.type}`}.`);
+    const item = spec.items?.type || 'string';
+    const ok = spec.type === 'array' ? Array.isArray(v) && v.every((x) => typeof x === item && x !== null) : typeof v === spec.type;
+    if (!ok) throw new Err('bad_args', `${tool.name}: "${k}" must be ${spec.type === 'array' ? `an array of ${item}s` : `a ${spec.type}`}.`);
     if (spec.enum && !spec.enum.includes(v)) throw new Err('bad_args', `${tool.name}: "${k}" must be one of ${spec.enum.join(', ')}.`);
     if (typeof v === 'string' && v.length > 1_000_000) throw new Err('bad_args', `${tool.name}: "${k}" is too large.`);
   }

@@ -75,7 +75,7 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Group | Tools |
 |---|---|
 | Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease; a tab still handed off is always left open) |
-| Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below), `overlay` (a note on the user's screen below the field they are in, while they work in the page themselves; see below) |
+| Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below), `overlay` (a note on the user's screen below the field they are in, matched to the question, while they work in the page themselves), `watch` (follow the user and be told when they change field, a question appears, the timer passes a point, a form is sent or the tab closes; see below) |
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
 | Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
@@ -110,7 +110,25 @@ When the user does the work in the page and the agent reads along (hints for a f
 - it is a separate always-on-top window, not part of the page: nothing is injected, and the page cannot see or change it;
 - it takes neither keyboard focus nor clicks, so typing in the page is never interrupted;
 - it follows its element as the page scrolls, stays inside the page's viewport, and hides while the tab is not the visible one;
-- one note exists at a time. Calling `overlay` again replaces it, `clear: true` removes it, and it goes when the tab is closed or the lease ends.
+- one note exists at a time. `clear: true` removes it, and it goes when the tab is closed or the lease ends.
+
+Notes can be prepared per question: `overlay { rules: [{ match: "Sign in with Google", text: "..." }, ...] }`. The note shown is the one whose `match` (a piece of the question's text, or `/a regex/`) is part of the question the user is in, found from the field's fieldset legend, its group's label, or the nearest heading or label before it. Position does not matter, so this works for a page that shows all its questions and for one that reveals them one at a time; rules sent later add to those already set (a rule with the same `match` replaces its note). `text` is the note when no rule matches. Clicking outside a field keeps the last note on screen. While the page's timer is known (see `watch`), each note ends with a status line: time left and the words in the field.
+
+### Following the user while they work
+
+`watch` lets an agent follow a person doing the work themselves (a timed test, a long form) without polling. It returns as soon as something happens, at most after `timeoutMs` (default 60 s, then `no change`), and nothing that happens between calls is missed:
+
+```
+focus: "4. What can go wrong in a Sign in with Google flow?" (48 words so far)
+question: "5. Design judgment: one well-designed page, one poor one"
+timer: 05:00 left                      (with timer: "#countdown" and alertAt: [1200, 300, 60])
+sent: POST /apply/submit → 200         (a form or API call the page sent)
+navigated: https://example.com/thanks
+gone: closed outside this task; last page …; last form or request sent: POST /apply/submit → 200 at 20:31:05
+now: in "5. Design judgment…", 07:28 left
+```
+
+While a tab is followed the user sees a small "● following along" note in the corner of the page, with the time left when a timer is set, so they can tell an agent is with them without switching windows. `stop: true` ends it. The overlay and `watch` read the same page state (one evaluate per 400 ms, nothing injected).
 
 Only the user sees it: screen recorders, screenshots and screen sharing leave the note out, so nothing has to be hidden before recording. Set `overlayInRecordings: true` to have it captured like any other window (on Windows older than 10 2004 it always is). Windows only; it needs Python with tkinter (`pythonPath` when python is not on PATH).
 
@@ -123,7 +141,7 @@ Tool definitions take up context in every agent session, so the MCP server lists
 | Pack | Tools |
 |---|---|
 | `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `handoff`, `eval`, `screenshot`, `report_problem` |
-| `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog`, `overlay` |
+| `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog`, `overlay`, `watch` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
 | `share` | `tabs_all`, `tab_take`, `activity` |
 | `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf`, `record` |
@@ -135,6 +153,17 @@ To list more up front for an agent that uses them constantly: `tabharbor mcp --t
 
 Every call is recorded with its output size (tokens), latency and outcome, so the trade-offs are measurable rather than guessed. `tabharbor stats` aggregates the audit log into a per-tool table — calls, error rate, median latency, median and total output tokens — ordered by how many tokens each tool has cost. Text is counted at about 4 characters a token; an image at what a model pays to look at it (estimated from its pixel size, at most about 1,600 tokens), not the length of its base64. Failed calls keep their error message, so `tabharbor log` shows why something failed. That is the evidence for deciding whether a capability earns its place, or whether a format change (compact record rows, `within`, `changes`) actually paid off.
 
+### New versions load by themselves
+
+The daemon notices when its own code changes, the way a long-running service picks up a new release without anyone restarting it, and moves onto it at a moment when nobody loses anything:
+
+1. **It waits for the code to settle**: unchanged for 10 seconds, so an editor saving file after file is not caught halfway.
+2. **It waits for a quiet moment**: no call running that cannot simply be repeated (a waiting `watch` can), and no state that only this process holds: the isolated browser (it closes with the daemon), a recording, a tab handed to the user, or settings that live in a tab's session (`emulate`, `geolocation`, `timezone`, `offline`, `inject`; resetting them clears the hold). `tabharbor status` says what it is waiting for.
+3. **It checks that the new code loads** (`tabharbor daemon --selftest` in a separate process). If not, it keeps running and logs why; that version is not tried again.
+4. **It hands over**: new calls are answered `retry`, the leases and tabs are written down, the old daemon lets go of the browser without closing a single tab and starts its successor, which attaches to the same tabs under the same lease ids and tab names, with the same route rules, header, scope, notes and `watch` and overlay state.
+
+Agents do not notice beyond one note: their client repeats a call answered `retry` on the new daemon, and introduces itself with the same token, so an MCP agent gets its leases back on its new connection without passing a lease id (one that does not come back within a minute is released). The note "Tabharbor restarted to load new code" arrives with the next result; console and network logs start afresh. `tabharbor upgrade` does the same at once, without waiting for the code to change; `--force` does not wait for a quiet moment (isolated leases end, tab settings are reset and the task is told). An MCP helper that is older than the daemon passes tools it does not know to the daemon, so new tools work without restarting agents.
+
 ### Human commands
 
 ```
@@ -143,6 +172,7 @@ tabharbor log [-n 50] [--task x] audit log: every action, by every agent, with i
 tabharbor stats                  per-tool output tokens, latency and error rate
 tabharbor evict <id-prefix|task> reclaim a lease by hand
 tabharbor stop [--force]         stop the daemon (refused while tasks are active unless forced)
+tabharbor upgrade [--force]      restart onto the code on disk now, keeping every lease and tab (see below)
 tabharbor problems               problems agents reported about the tool itself (`report_problem`)
 tabharbor doctor [--prune]       check Chrome, configured browsers, daemon; list every MCP helper with its
                                  parent session and last call. --prune ends helpers whose session has exited
@@ -209,10 +239,11 @@ Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never
 | No orphans when the daemon crashes | Owned tab ids are journaled; the next daemon closes leftovers when it connects. Leftover isolated browsers are shut down and their temp profiles deleted; a temp profile Windows would not let go of is swept at the next start. |
 | No stale locks | The daemon is a singleton by owning a named pipe (unix socket elsewhere). There are no lock or pid files. |
 | Shutdown never interrupts a task | `stop` is refused while leases exist unless `--force`. Stopping never closes the shared browser. |
+| Upgrades never interrupt a task | A changed daemon hands its leases and tabs to its successor only at a quiet moment and only once the new code is shown to load; tabs are never closed, lease ids and tab names stay, and clients repeat a call answered `retry`. |
 | Browser restarts are survived | When Chrome goes away, leases stay, their tabs are reported gone, and the next `tab_open` reconnects (or relaunches). |
 | Popups do not leak | A tab opened by a page joins the lease of the page that opened it and is closed with it. |
 
-`npm test` proves these against a real Chrome: 8 concurrent tasks with interleaved input, tabs closed from outside, agent processes killed, the daemon killed, six agents cold-starting at once, browser restarts. `TH_HEADED=1 npm test` runs the same suite with visible windows.
+`npm test` proves these against a real Chrome: 8 concurrent tasks with interleaved input, tabs closed from outside, agent processes killed, the daemon killed, six agents cold-starting at once, browser restarts, and a daemon upgrading itself under an MCP agent and a CLI agent mid-task. `TH_HEADED=1 npm test` runs the same suite with visible windows.
 
 ## Security
 
@@ -299,7 +330,8 @@ src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
 src/intercept.js   the one request interceptor per tab: the lease's route rules and header, files arriving
 src/download.js    save files with a tab's login, re-checking policy at every redirect; show viewable ones
 src/handoff.js     hand a tab to the user for a step only they can do, and wait for them
-src/overlay.js     a note on the user's screen below an element of the tab; overlay.py is its window
+src/overlay.js     a note on the user's screen below the field they are in, matched to its question; overlay.py is its window
+src/watch.js       follows the user in a tab: field and question, new questions, page timer, forms sent, navigation
 src/notify.js      Windows desktop notifications (no dependencies)
 src/writeguard.js  explain refused writes (Windows Controlled Folder Access, from the Defender log)
 src/record.js      video of a tab from the screencast, joined with ffmpeg
@@ -308,8 +340,9 @@ src/broker.js      leases, ownership, take-over, scope, activity log, reaping, c
 src/policy.js      the configurable limits: blocked/allowed sites, rate limit, headers, argument checks
 src/audit.js       append-only audit log of every call, with per-tool stats
 src/tools.js       the tool table (with packs) shared by MCP and CLI
-src/daemon.js      singleton process and pipe server
-src/client.js      daemon connection with auto-start
+src/daemon.js      singleton process and pipe server; hands over to its successor when its code changes
+src/upgrade.js     notices new code, waits for it to settle, checks it loads
+src/client.js      daemon connection with auto-start; repeats a call answered "retry" across a handover
 src/mcp.js         stdio MCP server
 test/              ownership, concurrency, crash and lifecycle tests
 ```

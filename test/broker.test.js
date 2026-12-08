@@ -11,7 +11,7 @@ import { dispatch } from '../src/tools.js';
 import { findChrome } from '../src/config.js';
 
 const cfg = (extra = {}) => ({
-  defaultBrowser: 'main', chromePath: null, leaseTtlMinutes: 15, maxTabsPerLease: 10, notifyOnHandoff: false, handoffMaxMinutes: 60, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'], proxyBypassList: '<-loopback>' },
+  defaultBrowser: 'main', chromePath: null, pythonPath: 'no-such-python', leaseTtlMinutes: 15, maxTabsPerLease: 10, notifyOnHandoff: false, handoffMaxMinutes: 60, isolated: { headless: !process.env.TH_HEADED, args: ['--site-per-process'], proxyBypassList: '<-loopback>' },
   browsers: { main: { userDataDir: profileDir('main'), args: CHROME_ARGS }, second: { userDataDir: profileDir('second'), args: CHROME_ARGS } }, ...extra,
 });
 const wsOf = (name) => { const [port, p] = fs.readFileSync(path.join(profileDir(name), 'DevToolsActivePort'), 'utf8').trim().split('\n'); return `ws://127.0.0.1:${port}${p}`; };
@@ -910,6 +910,54 @@ test('overlay: needs text, clearing nothing is not an error, and a headless tab 
   // The isolated browser is headless: nobody could see the note. (Shown for real only with TH_HEADED, by hand.)
   if (!process.env.TH_HEADED) await assert.rejects(call(1, 'overlay', { lease: l, text: 'a hint' }), rejectsWith('bad_args'));
   await call(1, 'release', { lease: l });
+});
+
+test('overlay rules: each needs match and text', async () => {
+  const l = await acquire(1, 'overlay-rules', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/quiz` });
+  await assert.rejects(call(1, 'overlay', { lease: l, rules: [{ match: 'First' }] }), rejectsWith('bad_args'));
+  await assert.rejects(call(1, 'overlay', { lease: l, rules: ['not an object'] }), rejectsWith('bad_args'));
+  await call(1, 'release', { lease: l });
+});
+
+test('watch: questions as they appear, the field the user is in, timer alerts, a form sent, and the tab closing', async () => {
+  const l = await acquire(1, 'watch');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/quiz` });
+  const seen = [];
+  // Events arrive over several calls; nothing is lost between them.
+  const follow = async (re, label, extra = {}) => until(async () => { seen.push(await call(1, 'watch', { lease: l, timeoutMs: 1500, ...extra })); return re.test(seen.join('\n')); }, 10000, label);
+  await follow(/question: "1\. First question"/, 'first question', { timer: '#timer', alertAt: [2] });
+  await call(1, 'eval', { lease: l, js: 'const a = document.getElementById("a1"); a.focus(); a.value = "one two three"; 1' });
+  await follow(/focus: "1\. First question" \(3 words so far\)/, 'focus with word count');
+  await follow(/question: "2\. Second question"/, 'a question revealed later');
+  await follow(/timer: 00:02 left/, 'timer alert');
+  await follow(/timer: time is up/, 'time up');
+  await call(1, 'click', { lease: l, target: '#send' });
+  await follow(/sent: POST \/api → 200/, 'form sent');
+  assert.match(seen.at(-1), /now: in "1\. First question"|now: 00:00 left/);
+  // A watch that is waiting when the tab closes returns at once, with what the page last sent.
+  const waiting = call(1, 'watch', { lease: l, timeoutMs: 30000 });
+  await sleep(300);
+  await call(1, 'tab_close', { lease: l });
+  assert.match(await waiting, /gone: closed by its task; last page .*\/quiz; last form or request sent: POST \/api → 200/);
+});
+
+test('restarts wait for state they would drop; a waiting watch is answered "retry"', async () => {
+  const l = await acquire(1, 'quiet');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=still` });   // a page where nothing changes by itself
+  assert.equal(broker.quiet(), null, 'a plain lease with a tab moves to a new daemon as it is');
+  await call(1, 'emulate', { lease: l, device: 'phone' });
+  assert.match(broker.quiet(), /task "quiet" has set emulate on t1/);
+  await call(1, 'emulate', { lease: l, reset: true });
+  assert.equal(broker.quiet(), null, 'reset gives the state back');
+  assert.match(await call(1, 'watch', { lease: l, timeoutMs: 1000 }), /question:/);   // the page's questions, at once
+  const waiting = call(1, 'watch', { lease: l, timeoutMs: 30000 });                     // now nothing happens: it waits
+  await sleep(300);
+  broker.interrupt();
+  await assert.rejects(waiting, rejectsWith('retry'));
+  const iso = await acquire(2, 'iso', { browser: 'isolated' });
+  assert.match(broker.quiet(), /isolated browser/);
+  await call(2, 'release', { lease: iso });
 });
 
 test('a task confined to a scope may still blank its tab or open a local file', async () => {
