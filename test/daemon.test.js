@@ -124,6 +124,9 @@ test('upgrade: a new daemon takes over every lease and tab; agents carry on with
   assert.match(w.text, /Note: Tabharbor restarted to load new code/, 'the agent is told, with its next call');
   const after = await status();
   assert.notEqual(after.pid, before.pid, 'a new daemon runs');
+  // The connection to Chrome was kept open by the keeper, so Chrome did not ask the user to Allow again.
+  assert.ok(before.browsers[0].keeper?.pid, 'the browser is reached through the keeper');
+  assert.deepEqual(after.browsers[0].keeper, before.browsers[0].keeper, 'the same keeper, and no new connection to Chrome');
   assert.deepEqual(after.leases.map((l) => l.task).sort(), ['cli-upgrade', 'mcp-upgrade']);
   assert.equal(after.leases.find((l) => l.task === 'mcp-upgrade').bound, 'client', 'the MCP agent has its lease back on its new connection');
   const siteTabs = async () => (await o.pages()).filter((p) => p.url.startsWith(site.url)).length;
@@ -159,8 +162,12 @@ test('upgrade waits for state a restart would drop, unless forced; new code on d
   assert.equal((await status()).code.pending, false);
 });
 
-test('stopping the daemon leaves the shared browser running', async () => {
+test('stopping the daemon leaves the shared browser running, and ends the keeper', async () => {
+  // The upgrades above happened with no task running: the new daemon took the kept connection up all the same.
+  const keeper = (await status()).browsers[0].keeper?.pid;
+  assert.ok(keeper, 'a keeper holds the connection');
   await ok('stop');
   await until(async () => (await cli('status')).out.includes('not running'), 5000, 'daemon stopped');
+  await until(async () => { try { process.kill(keeper, 0); return false; } catch { return true; } }, 5000, 'keeper exited');
   assert.ok((await o.pages()).length >= 1, 'the browser is still up and still answers');
 });

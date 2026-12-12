@@ -11,6 +11,7 @@ import { toWire, Err } from './errors.js';
 import { AUDIT_FILE, BIN, HANDOVER_FILE, HOME, LOG_FILE, PIPE, loadConfig } from './config.js';
 import { Audit } from './audit.js';
 import { Upgrader } from './upgrade.js';
+import { listen } from './pipe.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -21,7 +22,7 @@ export async function runDaemon({ selftest = false } = {}) {
   const log = (msg) => { try { fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${msg}\n`); } catch {} };
 
   const server = net.createServer();
-  await listen(server);            // exits the process if another daemon already owns the pipe
+  await listen(server, PIPE);      // exits the process if another daemon already owns the pipe
   // Before anyone is served, so nothing is written meanwhile: today's masking rules over what is already logged.
   try { const n = Audit.scrubFile(AUDIT_FILE); if (n) log(`audit log: masked secrets in ${n} earlier row(s)`); } catch (e) { log(`audit log scrub failed: ${e.message}`); }
   const broker = new Broker(loadConfig(), log);
@@ -133,27 +134,4 @@ export async function runDaemon({ selftest = false } = {}) {
   process.on('SIGTERM', () => stop('SIGTERM'));
   process.on('uncaughtException', (e) => log(`uncaughtException: ${e.stack}`));
   process.on('unhandledRejection', (e) => log(`unhandledRejection: ${e?.stack || e}`));
-}
-
-function listen(server) {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + 10000;
-    const attempt = () => {
-      server.once('error', (e) => {
-        if (e.code !== 'EADDRINUSE') { console.error(e.message); process.exit(1); }
-        // Someone holds the pipe. If it answers, a daemon is already running and this one is redundant.
-        const probe = net.connect(PIPE);
-        probe.once('connect', () => { probe.destroy(); process.exit(0); });
-        probe.once('error', () => {
-          // Nobody answers: a daemon that died left its socket file, or one handing over is still letting go of the
-          // pipe. Try again for a few seconds rather than leave its successor unstarted.
-          if (Date.now() > deadline) process.exit(1);
-          if (process.platform !== 'win32') fs.rmSync(PIPE, { force: true });
-          setTimeout(attempt, 200);
-        });
-      });
-      server.listen(PIPE, () => { if (process.platform !== 'win32') fs.chmodSync(PIPE, 0o600); resolve(); });
-    };
-    attempt();
-  });
 }

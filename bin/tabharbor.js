@@ -24,10 +24,12 @@ const HELP = `tabharbor ${pkg.version} — one logged-in browser, many agents, n
                                      with its parent session; --prune ends helpers whose session has exited
                                      (--idle-hours N also ends helpers idle that long that hold no lease)
   tabharbor evict <id-prefix|task>   reclaim a lease by hand and close its tabs
-  tabharbor stop [--force]           stop the daemon (refused while tasks are active unless --force)
+  tabharbor stop [--force]           stop the daemon and close its connections to Chrome, so Chrome asks to Allow
+                                     again next time (refused while tasks are active unless --force)
   tabharbor upgrade [--force]        restart the daemon onto the code on disk now, keeping every lease and tab.
                                      It does this by itself when its code changes, at a moment nothing is lost;
-                                     --force does not wait for that (tab settings such as emulate are reset)
+                                     --force does not wait for that (tab settings such as emulate are reset).
+                                     Chrome is not asked to Allow again: its connection is kept open meanwhile
 
 Agent commands (the same tools the MCP server exposes):
   tabharbor acquire <task> [--browser <name>|isolated] [--owner-pid <pid>] [-q]
@@ -95,6 +97,7 @@ async function main() {
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') return console.log(HELP);
   if (cmd === '--version' || cmd === 'version') return console.log(pkg.version);
   if (cmd === 'daemon') return (await import('../src/daemon.js')).runDaemon({ selftest: rest.includes('--selftest') });
+  if (cmd === 'keeper') return (await import('../src/keeper.js')).runKeeper();
   if (cmd === 'mcp') return (await import('../src/mcp.js')).runMcp(pkg.version, rest.includes('--tools') ? rest[rest.indexOf('--tools') + 1] : undefined);
   if (cmd === 'doctor') return doctor();
   if (cmd === 'problems') return console.log(fs.existsSync(PROBLEMS_FILE) ? fs.readFileSync(PROBLEMS_FILE, 'utf8') : 'no problems reported');
@@ -137,7 +140,7 @@ function printStatus(s) {
   console.log(`daemon: pid ${s.pid}, up ${s.uptimeSeconds}s`);
   const c = s.code;
   if (c) console.log(`code: ${c.running}${!c.pending ? ' (up to date)' : c.broken ? `, new code ${c.onDisk} does not load (see daemon.log)` : `, new code ${c.onDisk} loads ${c.waiting ? `when this is over: ${c.waiting}` : 'within seconds'}`}`);
-  for (const b of s.browsers) console.log(`browser ${b.name}: ${b.connected ? 'connected' : 'not connected'}`);
+  for (const b of s.browsers) console.log(`browser ${b.name}: ${b.connected ? 'connected' : 'not connected'}${b.keeper ? ` (kept open across restarts by keeper pid ${b.keeper.pid}; connections opened: ${b.keeper.opens})` : ''}`);
   if (!s.leases.length) return console.log('leases: none');
   for (const l of s.leases) {
     console.log(`lease ${l.id}  task="${l.task}"  browser=${l.browser}  age ${dur(l.ageSeconds)}  idle ${dur(l.idleSeconds)}  ends in ${dur(l.expiresInSeconds)}  held by ${l.bound}`);

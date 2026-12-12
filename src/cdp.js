@@ -10,23 +10,7 @@ export class Cdp extends EventEmitter {
   defaultTimeoutMs = 30000;
 
   /** @param {string} wsUrl browser-level endpoint (ws://host:port/devtools/browser[/uuid]) */
-  static connect(wsUrl, timeoutMs = 60000) {
-    return new Promise((resolve, reject) => {
-      const started = Date.now();
-      const ws = new WebSocket(wsUrl);
-      // Chrome's opt-in debugging mode holds a new connection open, unanswered, until the human clicks "Allow".
-      // A refusal is instant; anything slow means the prompt is (or was) waiting on screen.
-      const fail = () => {
-        clearTimeout(timer);
-        reject(Date.now() - started > 1500
-          ? new Err('allow_pending', `Chrome is waiting for its "Allow remote debugging?" prompt to be answered (waited ${Math.round((Date.now() - started) / 1000)}s). Click Allow in the Chrome window, then retry. It is asked once per Chrome run.`)
-          : new Err('browser_unreachable', `Cannot connect to ${wsUrl}`));
-      };
-      const timer = setTimeout(() => { fail(); try { ws.close(); } catch {} }, timeoutMs);
-      ws.onopen = () => { clearTimeout(timer); resolve(new Cdp(ws)); };
-      ws.onerror = fail;
-    });
-  }
+  static async connect(wsUrl, timeoutMs = 60000) { return new Cdp(await openSocket(wsUrl, timeoutMs)); }
 
   constructor(ws) {
     super();
@@ -57,7 +41,8 @@ export class Cdp extends EventEmitter {
     });
   }
 
-  close() { try { this.#ws.close(); } catch {} this.#onClose(); }
+  /** keep: a keeper (keeper.js) holds on to the browser connection for the next daemon; otherwise it lets go too. */
+  close(keep = false) { try { if (!keep) this.#ws.release?.(); this.#ws.close(); } catch {} this.#onClose(); }
 
   #onMessage(data) {
     let msg; try { msg = JSON.parse(data); } catch { return; }
@@ -94,4 +79,23 @@ export class Cdp extends EventEmitter {
     this.#pending.clear(); this.#late.clear();
     this.emit('close');
   }
+}
+
+/** A raw websocket to a browser endpoint, open. Chrome's opt-in debugging mode holds a new connection open,
+ *  unanswered, until the human clicks "Allow" in its prompt. A refusal is instant; anything slow means the prompt is
+ *  (or was) waiting on screen. */
+export function openSocket(wsUrl, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const ws = new WebSocket(wsUrl);
+    const fail = () => {
+      clearTimeout(timer);
+      reject(Date.now() - started > 1500
+        ? new Err('allow_pending', `Chrome is waiting for its "Allow remote debugging?" prompt to be answered (waited ${Math.round((Date.now() - started) / 1000)}s). Click Allow in the Chrome window, then retry. Chrome asks whenever Tabharbor opens a new connection to it: after Chrome restarts, or after Tabharbor was stopped.`)
+        : new Err('browser_unreachable', `Cannot connect to ${wsUrl}`));
+    };
+    const timer = setTimeout(() => { fail(); try { ws.close(); } catch {} }, timeoutMs);
+    ws.onopen = () => { clearTimeout(timer); ws.onerror = null; resolve(ws); };
+    ws.onerror = fail;
+  });
 }

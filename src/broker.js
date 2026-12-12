@@ -596,6 +596,8 @@ export class Broker {
     const KEEP = ['id', 'task', 'browser', 'ownerPid', 'client', 'ttlMs', 'ttlCapped', 'created', 'used', 'endsAt', 'current', 'seq', 'notes', 'profile', 'profileLabel', 'allowed', 'rate', 'header', 'proxy', 'routes', 'gone'];
     return {
       at: Date.now(),
+      // Reconnected at once, even with no lease on them, so the keeper's connection is taken up before it lapses.
+      browsers: [...this.#browsers.values()].filter((b) => b.cdp && !b.cdp.closed).map((b) => b.name),
       leases: [...this.leases.values()].map((l) => ({
         ...Object.fromEntries(KEEP.map((k) => [k, l[k]])), bound: l.connId !== null || !!l.awaitingUntil, warned: [...(l.warned || [])],
         tabs: [...l.tabs].map(([name, t]) => ({ name, targetId: t.targetId, borrowed: !!t.borrowed, pinned: [...t.pinned], watch: t.watcher?.save() ?? null, note: saveNote(t) })),
@@ -613,7 +615,7 @@ export class Broker {
         await cdp?.send('Target.detachFromTarget', { sessionId: t.sessionId }, undefined, 3000).catch(() => {});
       }
     }
-    for (const b of this.#browsers.values()) b.disconnect();
+    for (const b of this.#browsers.values()) b.disconnect(true);   // the keeper holds it for the successor
   }
 
   /** Read a predecessor's handover. Its tabs are not orphans: they are taken back by restore(), not closed. */
@@ -630,6 +632,9 @@ export class Broker {
     const h = this.#handover;
     if (!h) return;
     this.#handover = null;
+    for (const name of h.browsers || []) {
+      if (this.#browsers.has(name)) await this.#connection({ browser: name }).catch((e) => this.log(`reconnecting browser "${name}" failed: ${e.message}`));
+    }
     for (const s of h.leases) {
       const lease = { ...s, connId: null, awaitingUntil: s.bound && s.client ? Date.now() + 60000 : null, tabs: new Map(), warned: new Set(s.warned), busy: 0, contextId: null };
       delete lease.bound;   // a lease of a client too old to send a token is not waited for: it lives on its ttl
@@ -659,7 +664,7 @@ export class Broker {
   status() {
     const now = Date.now();
     return {
-      browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => ({ name: b.name, connected: !!b.cdp && !b.cdp.closed })),
+      browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => ({ name: b.name, connected: !!b.cdp && !b.cdp.closed, keeper: (!b.cdp?.closed && b.cdp?.keeper) || null })),
       leases: [...this.leases.values()].map((l) => ({
         id: l.id.slice(0, 4) + '…', task: l.task, browser: l.browser + (l.profileLabel ? ` / ${l.profileLabel}` : ''), tabs: [...l.tabs].map(([name, t]) => ({ name, url: t.url })),
         ageSeconds: Math.round((now - l.created) / 1000), idleSeconds: Math.round((now - l.used) / 1000),

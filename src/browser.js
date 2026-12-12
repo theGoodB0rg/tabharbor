@@ -1,11 +1,13 @@
 // Finds, launches and connects to a Chrome. Holds at most ONE browser-level connection per browser, shared by
-// every task: that keeps Chrome's "Allow remote debugging" prompt to once per browser run instead of once per agent.
+// every task, and held for it by the keeper (keeper.js) across daemon restarts: that keeps Chrome's "Allow remote
+// debugging" prompt to once per browser run instead of once per agent or per upgrade.
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Cdp } from './cdp.js';
+import { connectViaKeeper } from './keeper.js';
 import { Err } from './errors.js';
 import { defaultChromeUserDataDir, findChrome } from './config.js';
 import { PROBE_URL } from './tabtrack.js';
@@ -72,7 +74,10 @@ export class Browser {
 
   async #connect() {
     const wsUrl = await this.#endpoint();
-    const cdp = await Cdp.connect(wsUrl);
+    // The isolated browser closes with the daemon anyway, so only shared ones go through the keeper. If the keeper
+    // cannot start, a direct connection still works; it just does not outlive this daemon.
+    const cdp = this.isolated ? await Cdp.connect(wsUrl)
+      : await connectViaKeeper(wsUrl).catch((e) => (e.code === 'keeper_unavailable' ? Cdp.connect(wsUrl) : Promise.reject(e)));
     cdp.defaultTimeoutMs = (Number(this.globalCfg.commandTimeoutSeconds) || 30) * 1000;
     await cdp.send('Target.setDiscoverTargets', { discover: true });
     this.cdp = cdp; this.wsUrl = wsUrl;
@@ -227,7 +232,8 @@ export class Browser {
     child.on('error', () => {}); child.unref();
   }
 
-  disconnect() { this.cdp?.close(); this.cdp = null; }
+  /** keep: leave the connection with the keeper for the next daemon (a handover); otherwise it is closed. */
+  disconnect(keep = false) { this.cdp?.close(keep); this.cdp = null; }
 }
 
 /** A throwaway Chrome with an empty temp profile. Each lease gets its own incognito-style context inside it. */

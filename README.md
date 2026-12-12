@@ -33,7 +33,7 @@ Agents without MCP can use the CLI, which exposes the identical tools.
 ### Make your Chrome reachable
 
 Chrome (136+) refuses a debugging port on its default profile, so for your main profile you switch it on inside Chrome:
-open `chrome://inspect/#remote-debugging` and enable **Allow remote debugging for this browser instance**. Chrome asks you to click **Allow** the first time Tabharbor connects. Because Tabharbor holds a single connection for all agents, that is once per Chrome run, not once per agent.
+open `chrome://inspect/#remote-debugging` and enable **Allow remote debugging for this browser instance**. Chrome asks you to click **Allow** the first time Tabharbor connects. Because Tabharbor holds a single connection for all agents, and a small keeper process holds it open while the daemon restarts onto new code, that is once per Chrome run, not once per agent or per upgrade. It is asked again after Chrome restarts or after `tabharbor stop`.
 
 Any other profile directory is started for you, with debugging on, the first time a task asks for it.
 
@@ -162,7 +162,7 @@ The daemon notices when its own code changes, the way a long-running service pic
 3. **It checks that the new code loads** (`tabharbor daemon --selftest` in a separate process). If not, it keeps running and logs why; that version is not tried again.
 4. **It hands over**: new calls are answered `retry`, the leases and tabs are written down, the old daemon lets go of the browser without closing a single tab and starts its successor, which attaches to the same tabs under the same lease ids and tab names, with the same route rules, header, scope, notes and `watch` and overlay state.
 
-Agents do not notice beyond one note: their client repeats a call answered `retry` on the new daemon, and introduces itself with the same token, so an MCP agent gets its leases back on its new connection without passing a lease id (one that does not come back within a minute is released). The note "Tabharbor restarted to load new code" arrives with the next result; console and network logs start afresh. `tabharbor upgrade` does the same at once, without waiting for the code to change; `--force` does not wait for a quiet moment (isolated leases end, tab settings are reset and the task is told). An MCP helper that is older than the daemon passes tools it does not know to the daemon, so new tools work without restarting agents.
+Agents do not notice beyond one note: their client repeats a call answered `retry` on the new daemon, and introduces itself with the same token, so an MCP agent gets its leases back on its new connection without passing a lease id (one that does not come back within a minute is released). The note "Tabharbor restarted to load new code" arrives with the next result; console and network logs start afresh. The connection to Chrome is not reopened: the keeper (`src/keeper.js`) holds it and passes it to the new daemon, so Chrome does not ask to Allow again. What the old daemon set up on it (tab sessions, target discovery) is undone as if its connection had closed. `tabharbor upgrade` does the same at once, without waiting for the code to change; `--force` does not wait for a quiet moment (isolated leases end, tab settings are reset and the task is told). An MCP helper that is older than the daemon passes tools it does not know to the daemon, so new tools work without restarting agents.
 
 ### Human commands
 
@@ -342,6 +342,8 @@ src/audit.js       append-only audit log of every call, with per-tool stats
 src/tools.js       the tool table (with packs) shared by MCP and CLI
 src/daemon.js      singleton process and pipe server; hands over to its successor when its code changes
 src/upgrade.js     notices new code, waits for it to settle, checks it loads
+src/keeper.js      holds each Chrome connection across daemon restarts, so Chrome asks to Allow once
+src/pipe.js        the single-listener local pipe of the daemon and the keeper
 src/client.js      daemon connection with auto-start; repeats a call answered "retry" across a handover
 src/mcp.js         stdio MCP server
 test/              ownership, concurrency, crash and lifecycle tests
