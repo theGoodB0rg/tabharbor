@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { Cdp } from './cdp.js';
 import { Err } from './errors.js';
 import { defaultChromeUserDataDir, findChrome } from './config.js';
+import { PROBE_URL } from './tabtrack.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -162,7 +163,7 @@ export class Browser {
 
   /** Ask Chrome which profile new tabs currently land in: a chrome://version tab reports its own profile path. */
   async #identifyCurrent(cdp) {
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'chrome://version', background: true });
+    const { targetId } = await cdp.send('Target.createTarget', { url: PROBE_URL, background: true });
     try {
       const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       let value = '';

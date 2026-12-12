@@ -987,3 +987,64 @@ test('audit log: secrets an earlier version logged are masked when the daemon st
   assert.match(text, /"value":"\(password field, 9 chars\)"/, 'a value masked by an earlier version is left as it was');
   assert.equal(Audit.scrubFile(file), 0, 'a second pass changes nothing');
 });
+
+test('on a page that never finishes loading and changes by itself (Gmail), an ignored click says so at once; a real one does not', async () => {
+  const l = await acquire(1, 'noisy');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/noisy` });
+  const t0 = Date.now();
+  assert.match(await call(1, 'click', { lease: l, target: '#dead' }), /No effect within 1 s.+beyond what it keeps doing by itself/);
+  assert.ok(Date.now() - t0 < 4000, `the click took ${Date.now() - t0} ms; it must not wait for a load that never ends`);
+  assert.doesNotMatch(await call(1, 'click', { lease: l, target: '#live' }), /No effect/);
+  assert.match(await call(1, 'eval', { lease: l, js: 'location.hash' }), /thread/);
+  await call(1, 'release', { lease: l });
+});
+
+test('tabs_all: tabs by window, what the user opened, navigated and closed since the last look; release says where a taken tab was left', async () => {
+  const l = await acquire(1, 'aware');
+  await call(1, 'tabs_all', { lease: l, changes: true });   // sets the starting point
+  const id = await human.open(`${site.url}/page?id=fresh`);
+  const { sessionId } = await human.send('Target.attachToTarget', { targetId: id, flatten: true });
+  await human.send('Page.navigate', { url: `${site.url}/page?id=moved` }, sessionId);
+  await until(async () => (await human.pages()).some((p) => p.url.includes('id=moved')));
+  await sleep(300);
+  const all = await call(1, 'tabs_all', { lease: l, changes: true });
+  assert.match(all, /^Window \S+/m);
+  assert.match(all, /Marks: \* the user is in it now/);
+  assert.match(all, new RegExp(`opened\\s+${id.slice(0, 6).toLowerCase()}`, 'i'));
+  assert.match(all, /navigated .*id=fresh -> .*id=moved/);
+  assert.match(all, /page moved .*\(navigated .* from .*id=fresh\)/);
+  assert.match(await call(1, 'tabs_all', { lease: l, changes: true }), /Changes since your previous tabs_all:\n  none/);
+  // Taking the tab, moving it on and releasing: the user is told their tab is not where they left it.
+  await human.send('Target.detachFromTarget', { sessionId });
+  await call(1, 'tab_take', { lease: l, match: 'id=moved' });
+  await call(1, 'navigate', { lease: l, url: `${site.url}/page?id=elsewhere` });
+  assert.match(await call(1, 'release', { lease: l }), /t1 was on .*id=moved when you took it and is left on .*id=elsewhere/);
+  const l2 = await acquire(1, 'aware-2');
+  await human.send('Target.closeTarget', { targetId: id });
+  await sleep(300);
+  assert.match(await call(1, 'tabs_all', { lease: l2, changes: true }), new RegExp(`closed\\s+${id.slice(0, 6).toLowerCase()}\\s+page elsewhere`, 'i'));
+  await call(1, 'release', { lease: l2 });
+});
+
+test('tab tags: a named tab is found again after navigation and across leases; when it closes the tag says so and never moves', async () => {
+  const id = await human.open(`${site.url}/page?id=contract`);
+  const a = await acquire(1, 'tagger');
+  assert.match(await call(1, 'tab_tag', { lease: a, tag: 'gn-contract', tab: 'id=contract' }), /tagged \w{6} "gn-contract".*id=contract/);
+  await assert.rejects(call(1, 'tab_tag', { lease: a, tag: 't3', tab: 'id=contract' }), rejectsWith('bad_args'));
+  assert.match(await call(1, 'tabs_all', { lease: a }), /id=contract\s+\[tag: gn-contract\]/);
+  await call(1, 'release', { lease: a });
+  const b = await acquire(2, 'later-task');
+  assert.match(await call(2, 'tab_take', { lease: b, match: 'gn-contract' }), /took over t1: page contract/);
+  await call(2, 'navigate', { lease: b, tab: 'gn-contract', url: `${site.url}/page?id=uc` });
+  assert.match(await call(2, 'eval', { lease: b, tab: 'GN-Contract', js: 'location.search' }), /id=uc/);
+  await call(2, 'release', { lease: b });
+  await human.send('Target.closeTarget', { targetId: id });
+  await sleep(300);
+  const c = await acquire(1, 'after-close');
+  await call(1, 'tab_open', { lease: c, url: `${site.url}/page?id=uc` });   // same URL: the tag must still not land here
+  await assert.rejects(call(1, 'tab_take', { lease: c, match: 'gn-contract' }), (e) => e.code === 'tab_gone' && /closed \d+s ago\. Its last page was .*id=uc/.test(e.message));
+  assert.match(await call(1, 'tabs_all', { lease: c }), /Closed tagged tabs:\n  gn-contract  CLOSED/);
+  assert.match(await call(1, 'tab_tag', { lease: c, tag: 'gn-contract' }), /tagged .*"gn-contract" \(it was on a tab closed: .*id=uc\)/);
+  assert.match(await call(1, 'tab_tag', { lease: c, tag: 'gn-contract', remove: true }), /removed/);
+  await call(1, 'release', { lease: c });
+});

@@ -63,6 +63,12 @@ const PAGES = {
     <script>let left = 4; const t = setInterval(() => { left = Math.max(0, left - 1); document.getElementById('timer').textContent = '00:0' + left + ' remaining'; if (!left) clearInterval(t); }, 1000);
     setTimeout(() => document.getElementById('f').insertAdjacentHTML('beforeend', '<fieldset><legend>2. Second question</legend><textarea id="a2"></textarea></fieldset>'), 1500);</script>`,
   // A page whose load event never fires (an image that never arrives), like a mail app's long polling.
+  // Like Gmail: the document never reaches "complete", the page changes and polls by itself all the time, and only one
+  // of two rows reacts to a click (by changing the hash and the content, as opening a thread does).
+  '/noisy': () => `<title>noisy</title><img src="/hang"><span id="tick"></span><div id="main">
+    <div role="link" id="dead">A row that ignores clicks</div><div role="link" id="live" onclick="location.hash = 'thread'; document.getElementById('main').innerHTML = '<h1>Thread open</h1>'">A row that opens</div></div>
+    <script>let i = 0; setInterval(() => { const t = document.getElementById('tick'); t.style.width = (i++ % 9) + 'px'; t.append(document.createElement('i')); t.firstChild?.remove(); }, 40);
+    setInterval(() => fetch('/page?id=poll').catch(() => {}), 300);</script>`,
   '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);

@@ -77,7 +77,7 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 | Lease | `acquire`, `release` (`keep: [tabs]` hands finished tabs to the user instead of holding the lease; a tab still handed off is always left open) |
 | Human in the loop | `handoff` (give a tab to the user for a step only they can do, and wait; see below), `overlay` (a note on the user's screen below the field they are in, matched to the question, while they work in the page themselves), `watch` (follow the user and be told when they change field, a question appears, the timer passes a point, a form is sent or the tab closes; see below) |
 | Tabs (own) | `tab_open`, `tab_list`, `tab_select`, `tab_close` |
-| Tabs (browser-wide, deliberate) | `tabs_all` (every open tab and who holds it), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release) |
+| Tabs (browser-wide, deliberate) | `tabs_all` (every open tab by window, who holds it, which tab each window shows and which one the user is in, when each was opened or navigated; `changes: true` lists tabs opened, closed and navigated since the task's previous look), `tab_take` (take over an open tab; one another task is using needs `steal: true`; taken-over tabs are left open on release, and release says when one is left on a different page than the user had), `tab_tag` (a lasting name on a tab, kept in `~/.tabharbor/tags.json`: it follows the tab through navigation, window moves, leases and restarts, works as the tab in `tab_take` and every tab parameter, and once the tab closes it says when and where it was, never moving to another tab) |
 | Awareness | `activity` (other tasks, their tabs, their recent actions; typed text is never logged). A task is also told once when another task is on the same site. |
 | Navigate | `navigate`, `back`, `forward`, `reload` (each returns on the load event, or once the document is parsed and the network has been quiet for 500 ms, at most `loadWaitSeconds`: apps that never finish loading no longer cost 30 s), `wait` (text, selector, or `url` part, e.g. after a sign-in redirect) |
 | Read | `snapshot` (accessibility tree with element refs; `interactive`, `selectors`, `within: <selector>` to read one region (of several matches, the first visible one with text), `changes: true` for only what changed since last, after the page has settled), `text` (whole page, or `within`), `screenshot`, `eval` (uniform record arrays come back as compact rows, not repeated-key JSON) |
@@ -143,7 +143,7 @@ Tool definitions take up context in every agent session, so the MCP server lists
 | `core` (always listed) | `acquire`, `release`, `tab_open`, `tab_close`, `tab_select`, `navigate`, `snapshot`, `click`, `fill`, `press`, `wait`, `handoff`, `eval`, `screenshot`, `report_problem` |
 | `page` | `tab_list`, `back`, `forward`, `reload`, `text`, `type`, `hover`, `scroll`, `upload`, `dialog`, `overlay`, `watch` |
 | `devtools` | `console`, `network`, `inject`, `inspect`, `audit` |
-| `share` | `tabs_all`, `tab_take`, `activity` |
+| `share` | `tabs_all`, `tab_take`, `tab_tag`, `activity` |
 | `device` | `emulate`, `geolocation`, `timezone`, `offline`, `pdf`, `record` |
 | `net` | `request`, `route`, `cookies`, `download` |
 

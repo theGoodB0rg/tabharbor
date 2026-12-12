@@ -10,7 +10,9 @@ import { Interceptor } from './intercept.js';
 import { saveIfFile } from './download.js';
 import { endHandoff } from './handoff.js';
 import { Err } from './errors.js';
-import { AUDIT_FILE, HANDOVER_FILE, HOME, JOURNAL_FILE, withDefaults } from './config.js';
+import { AUDIT_FILE, HANDOVER_FILE, HOME, JOURNAL_FILE, TAGS_FILE, withDefaults } from './config.js';
+import { TabTrack, activeState, isTab, ago } from './tabtrack.js';
+import { Tags } from './tags.js';
 import { Watcher } from './watch.js';
 import { overlay, saveNote } from './overlay.js';
 import { Audit } from './audit.js';
@@ -26,12 +28,14 @@ export class Broker {
   #ended = new Map();          // leaseId -> { task, reason, at }: recent leases, so a late call learns why its lease is gone
   #tokens = new Map();         // connId -> the client's token: how a client is recognised again after a handover
   #handover = null;            // leases and tabs a predecessor handed over, until restore() takes them back
+  #track = new Map();          // browser name -> TabTrack: what happened to its tabs since we connected
   #timer;
 
   constructor(cfg, log = () => {}) {
     this.cfg = withDefaults(cfg); this.log = log;
     cfg = this.cfg;
     this.audit = new Audit(AUDIT_FILE);
+    this.tags = new Tags(TAGS_FILE);
     for (const [name, b] of Object.entries(cfg.browsers)) this.#browsers.set(name, new Browser(name, b, cfg));
     this.#recover();
     this.#loadHandover();
@@ -103,8 +107,10 @@ export class Broker {
     const browser = this.#browserOf(lease);
     const cdp = browser?.cdp;
     if (lease.browser !== 'isolated') keep = [...keep, ...[...lease.tabs].filter(([n, t]) => t.handoff && !keep.includes(n)).map(([n]) => n)];
+    const moved = [];
     for (const [name, tab] of lease.tabs) {
       await endHandoff(tab);
+      if (tab.borrowed && tab.takenUrl && tab.url !== tab.takenUrl && !tab.gone) moved.push(`${name} was on ${tab.takenUrl} when you took it and is left on ${tab.url}`);
       // A kept tab is let go like a taken-over one: detached and left open, never closed or journaled for cleanup.
       if (keep.includes(name)) tab.borrowed = true;
       tab.dispose(keep.includes(name) ? 'handed to the user' : `lease ${reason}`);
@@ -117,7 +123,7 @@ export class Broker {
     this.log(`release ${leaseId} task="${lease.task}" (${reason})`);
     this.audit.write({ event: 'lease ended', reason, task: lease.task, lease: lease.id.slice(0, 4), browser: lease.browser });
     await this.#maybeStopIsolated();
-    return keep;
+    return { kept: keep, moved };
   }
 
   /** A client process went away: everything it was holding is reclaimed. */
@@ -286,30 +292,67 @@ export class Broker {
   }
 
   // ---- deliberate exceptions to isolation: seeing and taking over existing tabs ------------------------------
-  /** Every normal tab in this lease's browser, with who holds it. Read-only; it grants no control. */
+  /** Every normal tab in this lease's browser, with who holds it and its tags. Read-only; it grants no control. */
   async browserTabs(lease) {
     if (lease.browser === 'isolated') throw new Err('bad_args', 'An isolated lease has no shared browser tabs to look at.');
     const cdp = await this.#connection(lease);
-    const { targetInfos } = await cdp.send('Target.getTargets');
-    const pages = targetInfos.filter((t) => t.type === 'page' && /^(https?|file|about|chrome|chrome-extension):/.test(t.url));
+    const pages = (await cdp.send('Target.getTargets')).targetInfos.filter(isTab);
     const profileOf = await this.#browserOf(lease).profileNamer(cdp, pages.map((t) => t.browserContextId));
     return pages.map((t) => {
       const own = this.#owned.get(t.targetId);
-      return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: profileOf(t.browserContextId),
+      return { id: t.targetId.slice(0, 6).toLowerCase(), targetId: t.targetId, title: t.title, url: t.url, profile: profileOf(t.browserContextId), tags: this.tags.of(t.targetId),
         holder: !own ? (this.#stuck.has(t.targetId) ? `stuck (task "${this.#stuck.get(t.targetId).task}" released it; it did not close)` : null) : own.lease === lease ? `you (${own.name})` : `task "${own.lease.task}"`, mine: own?.lease === lease, own };
     });
+  }
+
+  /** tabs_all: every tab grouped by window, which one each window is showing and which one the user is in, when each
+   *  was opened or last navigated, and (changes) what changed since this lease's previous tabs_all. */
+  async tabsAll(lease, { changes = false } = {}) {
+    const all = await this.browserTabs(lease);
+    const cdp = await this.#connection(lease), track = this.#track.get(lease.browser);
+    const state = await activeState(cdp, track, all, new Set(this.#owned.keys()));
+    const since = new Date(track.since).toTimeString().slice(0, 5);
+    const line = (t) => {
+      const st = state.get(t.targetId), s = track.tabs.get(t.targetId);
+      const mark = st.focused ? '*' : st.visible ? '>' : st.visible === null ? '?' : ' ';
+      const when = s?.navAt ? `navigated ${ago(s.navAt)} from ${s.from.slice(0, 100)}` : s?.openedAt ? `opened ${ago(s.openedAt)}` : '';
+      return `${mark} ${t.id}  ${(t.holder || 'free').padEnd(10)}  ${(t.profile || '-').padEnd(8)}  ${t.title.slice(0, 80)}  ${t.url}${t.tags.length ? `  [tag: ${t.tags.join(', ')}]` : ''}${when ? `  (${when})` : ''}`;
+    };
+    const windows = new Map();
+    for (const t of all) { const w = state.get(t.targetId).windowId ?? '?'; if (!windows.has(w)) windows.set(w, []); windows.get(w).push(t); }
+    const out = [...windows].map(([w, tabs]) => `Window ${w}${tabs.some((t) => state.get(t.targetId).minimized) ? ' (minimized)' : ''}:\n${tabs.map(line).join('\n')}`);
+    const focused = all.find((t) => state.get(t.targetId).focused);
+    const last = !focused && all.filter((t) => track.tabs.get(t.targetId)?.focusAt).sort((a, b) => track.tabs.get(b.targetId).focusAt - track.tabs.get(a.targetId).focusAt)[0];
+    out.unshift(focused ? `The user is in tab ${focused.id} now: ${focused.title.slice(0, 80)}  ${focused.url}`
+      : `No tab has keyboard focus: Chrome is not the window the user is in right now.${last ? ` The last tab seen focused was ${last.id} (${ago(track.tabs.get(last.targetId).focusAt)}).` : ''} The tab each window shows is marked >.`);
+    out.push(`Marks: * the user is in it now, > the tab its window shows, ? cannot be read because a task holds it (holding keeps a tab rendering), blank: a background tab. Tabs are listed by window, not in tab-strip order (Chrome does not expose that order). Times are from ${since}, when Tabharbor connected to this browser.`);
+    const tagged = this.tags.list().filter((l) => / CLOSED /.test(l));
+    if (tagged.length) out.push(`Closed tagged tabs:\n${tagged.join('\n')}`);
+    if (changes) {
+      const { events, cursor, lost } = track.changes(lease.tabsCursor || 0);
+      const what = (e) => e.kind === 'navigated' ? `${e.from.slice(0, 100)} -> ${e.url}` : `${e.title ? `${e.title.slice(0, 60)}  ` : ''}${e.url}`;
+      out.push(`Changes since ${lease.tabsCursor ? 'your previous tabs_all' : `${since} (your first tabs_all)`}${lost ? ' (older ones were dropped)' : ''}:\n${events.map((e) => `  ${ago(e.at).padEnd(8)} ${e.kind.padEnd(9)} ${e.targetId.slice(0, 6).toLowerCase()}  ${what(e)}`).join('\n') || '  none'}`);
+      lease.tabsCursor = cursor;
+    } else lease.tabsCursor = track.changes(0).cursor;
+    return out.join('\n\n');
+  }
+
+  /** One open tab of this lease's browser by tag, id, or a unique part of its URL or title. */
+  async #findTab(lease, match) {
+    const all = await this.browserTabs(lease);
+    const tag = this.tags.resolve(match, lease.browser);
+    const m = String(match).toLowerCase();
+    let hits = tag ? all.filter((t) => t.targetId === tag.targetId) : all.filter((t) => t.id === m || t.targetId.toLowerCase() === m);
+    if (!hits.length && !tag) hits = all.filter((t) => t.url.toLowerCase().includes(m) || t.title.toLowerCase().includes(m));
+    if (!hits.length) throw new Err('not_found', `No open tab matches "${match}". Use tabs_all to see what is open.`);
+    if (hits.length > 1) throw new Err('ambiguous', `"${match}" matches ${hits.length} tabs; use the id instead:\n${hits.map((t) => `  ${t.id}  ${t.title}  ${t.url}`).join('\n')}`);
+    return hits[0];
   }
 
   /** Take over an already-open tab. Free tabs can be taken; a tab another task holds needs steal:true. */
   async adoptTab(lease, match, steal = false) {
     if (this.cfg.allowTakeover === false) throw new Err('takeover_disabled', 'Taking over existing tabs is turned off in the configuration on this machine.');
-    const all = await this.browserTabs(lease);
-    const m = String(match).toLowerCase();
-    let hits = all.filter((t) => t.id === m || t.targetId.toLowerCase() === m);
-    if (!hits.length) hits = all.filter((t) => t.url.toLowerCase().includes(m) || t.title.toLowerCase().includes(m));
-    if (!hits.length) throw new Err('not_found', `No open tab matches "${match}". Use tabs_all to see what is open.`);
-    if (hits.length > 1) throw new Err('ambiguous', `"${match}" matches ${hits.length} tabs; use the id instead:\n${hits.map((t) => `  ${t.id}  ${t.title}  ${t.url}`).join('\n')}`);
-    const hit = hits[0];
+    const hit = await this.#findTab(lease, match);
     checkUrl(this.cfg, hit.url, 'take over');
     if (hit.mine) throw new Err('bad_args', `That tab is already yours (${hit.own.name}).`);
     let borrowed = true;
@@ -327,7 +370,18 @@ export class Broker {
     const { name, tab } = await this.#adopt(await this.#connection(lease), lease, hit.targetId, borrowed);
     lease.current = name;
     await tab.refreshInfo();
+    if (borrowed) tab.takenUrl = tab.url;
     return `took over ${name}: ${tab.title}\n${tab.url}${borrowed ? '\nThis tab was already open, so it will be left open (not closed) when you release.' : ''}`;
+  }
+
+  /** Put a named tag on a tab (one of this lease's, or any open tab by id, tag, URL or title), or take one off. */
+  async tagTab(lease, tag, which, remove = false) {
+    if (remove) { this.tags.remove(tag); return `removed tag "${tag}"`; }
+    if (lease.browser === 'isolated') throw new Err('bad_args', 'Tabs of the isolated browser cannot be tagged: they close with the lease.');
+    const own = !which || lease.tabs.has(which) ? this.tab(lease, which) : null;
+    const t = own ? { targetId: own.targetId, url: own.url, title: own.title } : await this.#findTab(lease, which);
+    const was = this.tags.set(tag, lease.browser, t, lease.task);
+    return `tagged ${t.targetId.slice(0, 6).toLowerCase()} "${tag}"${was}: ${t.title ? `${t.title.slice(0, 80)}  ` : ''}${t.url}\nThe tag stays on this tab through navigation, moves and other leases; use it as the tab in tab_take, or in any tool once you hold the tab.`;
   }
 
   // ---- shared awareness -------------------------------------------------------------------------------------
@@ -361,7 +415,12 @@ export class Broker {
   tab(lease, name) {
     const key = name || lease.current;
     if (!key) throw new Err('no_tab', 'This lease has no open tab. Use tab_open first.');
-    const tab = lease.tabs.get(key);
+    let tab = lease.tabs.get(key);
+    const tag = !tab && name && this.tags.resolve(name, lease.browser);
+    if (tag) {
+      tab = [...lease.tabs.values()].find((t) => t.targetId === tag.targetId);
+      if (!tab) throw new Err('not_yours', `The tab tagged "${name}" is open but not held by this lease${this.#owned.get(tag.targetId) ? ` (task "${this.#owned.get(tag.targetId).lease.task}" holds it)` : ''}. Take it with tab_take "${name}" first.`);
+    }
     if (!tab) throw new Err('tab_gone', `Tab ${key} is not open in this lease${lease.gone?.[key] ? ` (${lease.gone[key]})` : ''}. Open tabs: ${[...lease.tabs.keys()].join(', ') || 'none'}.`);
     return tab;
   }
@@ -378,7 +437,15 @@ export class Broker {
     // accepted) when a default proxy is configured or the lease that first needs it asks for one.
     if (lease.browser === 'isolated' && !browser) { browser = this.#isolated = new IsolatedBrowser(this.cfg, !!(lease.proxy || this.cfg.isolated?.proxy)); this.#journal(); }
     const cdp = await browser.ensure();
-    if (!this.#hooked.has(cdp)) { this.#hooked.add(cdp); this.#hook(browser, cdp); await this.#sweepOrphans(browser, cdp); }
+    if (!this.#hooked.has(cdp)) {
+      this.#hooked.add(cdp); this.#hook(browser, cdp);
+      if (!browser.isolated) {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        this.#track.set(browser.name, new TabTrack(targetInfos));
+        this.tags.reconcile(browser.name, targetInfos);
+      }
+      await this.#sweepOrphans(browser, cdp);
+    }
     if (lease.browser === 'isolated' && !lease.contextId) {
       const ctx = { disposeOnDetach: true };
       if (lease.proxy) {   // per-context: this lease's traffic goes through the proxy; others don't
@@ -404,7 +471,8 @@ export class Broker {
       this.#journal();
     };
     const CLOSED = 'it was closed (by the page itself, e.g. a sign-in popup finishing, or outside this task)';
-    cdp.on('Target.targetDestroyed', ({ targetId }) => lost(targetId, CLOSED));
+    const track = () => (browser.isolated ? null : this.#track.get(browser.name));
+    cdp.on('Target.targetDestroyed', ({ targetId }) => { track()?.destroyed(targetId); if (!browser.isolated) this.tags.closed(browser.name, targetId); lost(targetId, CLOSED); });
     cdp.on('Target.targetCrashed', ({ targetId }) => lost(targetId, 'the page crashed'));
     // Chrome detaches a session just before it destroys a closing tab, so detaching usually means it closed.
     cdp.on('Target.detachedFromTarget', ({ sessionId, targetId }) => {
@@ -415,12 +483,15 @@ export class Broker {
     });
     cdp.on('Target.targetInfoChanged', ({ targetInfo: t }) => {
       if (this.#claimMarked(t)) return;
+      if (!browser.isolated && t.type === 'page') { track()?.changed(t); if (isTab(t)) this.tags.changed(browser.name, t); }
       const own = this.#owned.get(t.targetId); const tab = own?.lease.tabs.get(own.name);
       if (tab) { tab.url = t.url; tab.title = t.title; }
     });
     // A tab opened by a page (popup, target=_blank) belongs to the lease that owns the page that opened it.
     cdp.on('Target.targetCreated', ({ targetInfo: t }) => {
-      if (this.#claimMarked(t) || t.type !== 'page' || this.#owned.has(t.targetId)) return;
+      if (this.#claimMarked(t)) return;
+      track()?.created(t);
+      if (t.type !== 'page' || this.#owned.has(t.targetId)) return;
       const opener = t.openerId && this.#owned.get(t.openerId);
       if (!opener || !this.leases.has(opener.lease.id)) return;
       this.#adopt(cdp, opener.lease, t.targetId)

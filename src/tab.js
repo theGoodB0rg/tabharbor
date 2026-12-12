@@ -527,17 +527,20 @@ export class Tab {
       if (effective === 'mouse') {
         const { x, y } = await this.#point(objectId, true);
         await this.#mouse('mouseMoved', x, y);
+        await watch?.mark();   // after the hover, so what hovering changes is not taken for the click's effect
         for (let n = 1; n <= (double ? 2 : 1); n++) {
           await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: n });
           sent();
           await this.#orDialog(this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: n }));
         }
       } else if (effective === 'js') {
+        await watch?.mark();
         sent();
         await this.#inPage(objectId, 'this.click();', [], session);
       } else {
         const focused = await this.#inPage(objectId, 'this.focus(); return document.activeElement === this;', [], session);
         if (focused === false) throw new Err('not_focusable', `${target} cannot take keyboard focus, so it cannot be activated by keyboard. Try via:"js".`);
+        await watch?.mark();
         sent();
         await this.#key('Enter');
       }
@@ -545,8 +548,11 @@ export class Tab {
   }
 
   /** Start watching for any effect of an action on `objectId`: a change to the page, a navigation, a new window, a
-   *  request, a dialog. Form fields are not watched: focusing or ticking one changes no markup. */
+   *  request, a dialog. Form fields are not watched: focusing or ticking one changes no markup. Pages that change all
+   *  the time by themselves (Gmail: timers, polling) are judged against their own rate: mark() is called just before
+   *  the input is sent, and only change clearly above the rate seen until then counts as the action's effect. */
   async #watchEffect(objectId) {
+    const BASELINE_MS = 200;
     const K = '__tabharborEffect';
     const skip = await this.#inPage(objectId, `if (this.closest('input, select, textarea, label, option, [contenteditable]')) return true;
       window['${K}']?.o.disconnect();
@@ -554,8 +560,8 @@ export class Tab {
       w.o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
       return false;`).catch(() => true);
     if (skip !== false) return null;
-    const req = this.dev.mark().req;
-    let opened = false;
+    const started = Date.now(), req0 = this.dev.mark().req;
+    let opened = false, base = null;
     const onOpen = (p, sid) => { if (sid === this.sessionId) opened = true; };
     this.#cdp.on('Page.windowOpen', onOpen);
     let stopped = false;
@@ -564,16 +570,27 @@ export class Tab {
       this.#cdp.off('Page.windowOpen', onOpen);
       if (!this.gone) this.#send('Runtime.evaluate', { expression: `window['${K}']?.o.disconnect(); delete window['${K}'];` }, 3000).catch(() => {});
     };
+    const read = () => this.#send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = window['${K}']; return w && { n: w.n, moved: location.href !== w.url }; })()` }, 3000)
+      .then((r) => r.result?.value ?? null, () => null);
+    // More than twice the background rate, plus a margin, counts; on a quiet page any change does.
+    const above = (pre, preMs, post, postMs) => post > (pre ? 2 * pre * postMs / Math.max(preMs, 50) + 3 : 0);
     return {
       stop,
+      // The background rate needs a long enough look to be seen at all; most of it overlaps finding the element.
+      mark: async () => { await sleep(BASELINE_MS - (Date.now() - started)); const s = await read(); base = { n: s?.n ?? 0, req: this.dev.requestsSince({ req: req0 }), at: Date.now() }; },
       verdict: async (msg, target) => {
         try {
+          base ??= { n: 0, req: 0, at: started };
+          const preMs = base.at - started;
           for (const end = Date.now() + 1000; ;) {
-            if (this.gone || this.dialog || opened || this.dev.requestsSince(req)) return msg;
-            const n = await this.#send('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = window['${K}']; return !w ? 1 : w.n + (location.href !== w.url ? 1 : 0); })()` }, 3000)
-              .then((r) => r.result?.value, () => 1);
-            if (n) return msg;
-            if (Date.now() > end) return `${msg}\nNo effect within 1 s: the page did not change, navigate, open a window or send a request. If it was still loading, wait for it and click again; otherwise click with via:"keyboard" or via:"js", or inspect ${target} to see what handles it.`;
+            if (this.gone || this.dialog || opened) return msg;
+            const s = await read(), postMs = Date.now() - base.at;
+            // No observer left means the document was replaced: the action navigated.
+            if (!s || s.moved) return msg;
+            // A page that polls sends requests whether clicked or not, so requests count only on a page that was quiet.
+            const quiet = !base.n && !base.req;
+            if (above(base.n, preMs, s.n - base.n, postMs) || (quiet && this.dev.requestsSince({ req: req0 }) > base.req)) return msg;
+            if (Date.now() > end) return `${msg}\nNo effect within 1 s: the page did not change, navigate, open a window or send a request${base.n || base.req ? ' beyond what it keeps doing by itself' : ''}. If it was still loading, wait for it and click again; otherwise click with via:"keyboard" or via:"js", click a more specific element inside it (snapshot within it, or a text= selector), or inspect ${target} to see what handles it.`;
             await sleep(100);
           }
         } finally { stop(); }
@@ -585,11 +602,12 @@ export class Tab {
    *  page. If the tab closes after that (a sign-in popup closing itself on click), the action happened: it is reported
    *  as done, never as an error an agent might answer by doing it again. */
   async #act(msg, act, verdict = null) {
+    const before = await this.#readyState();
     const load = this.#once('Page.frameStartedLoading', 250);
     let sent = false;
     try {
       await act(() => { sent = this.acted = true; });
-      const loading = await this.#afterAction(load);
+      const loading = await this.#afterAction(load, before);
       return await this.#after(verdict && !loading ? await verdict.check(msg) : msg);
     } catch (e) {
       if (sent && (e.code === 'tab_gone' || this.gone)) return `${msg}\nThe tab then closed; for a popup such as a sign-in window that is expected. Continue in your other tab (tab_select).`;
@@ -597,14 +615,16 @@ export class Tab {
     } finally { verdict?.stop(); }
   }
   /** If the action started a page load, wait for it, so the next command does not read a half-loaded page.
-   *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too. */
-  async #afterAction(started) {
+   *  Some pages navigate a moment after the event (script-handled submits), so the document state is checked too.
+   *  A page whose document never reaches "complete" by itself (Gmail stays "interactive") is not taken for loading. */
+  async #afterAction(started, before) {
     const ready = this.#ready(8000);
     let loading = await started;
-    if (!loading && !this.dialog) loading = await this.#send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, 2000).then((r) => r.result?.value !== 'complete', () => true);
+    if (!loading && !this.dialog && before === 'complete') loading = await this.#readyState() !== 'complete';
     if (loading) { this.#resetRefs(); await ready; } else ready.cancel();
     return loading;
   }
+  #readyState() { return this.#send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, 2000).then((r) => r.result?.value, () => null); }
   async hover(target) { const { objectId } = await this.#resolve(target); const { x, y } = await this.#point(objectId); await this.#mouse('mouseMoved', x, y); return `hovering ${target}`; }
 
   /** Everything known about one element: how to address it, what it responds to, and what could stop a click. */

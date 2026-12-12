@@ -31,8 +31,9 @@ export const TOOLS = [
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease. A tab still handed to the user (handoff) is always left open.',
     params: { keep: { type: 'array', items: S, description: 'Your tabs (t1, t2…) to hand to the user: left open, owned by no task.' } },
     run: async (broker, lease, p) => {
-      const kept = await broker.release(lease.id, 'released', [...new Set([].concat(p.keep || []))]);
-      return kept.length ? `released; left open for the user: ${kept.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed';
+      const { kept, moved } = await broker.release(lease.id, 'released', [...new Set([].concat(p.keep || []))]);
+      return (kept.length ? `released; left open for the user: ${kept.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed')
+        + (moved.length ? `\nTaken-over tabs left on a different page than the user had: ${moved.join('; ')}.` : '');
     } },
 
   { name: 'tab_open', on: 'lease', args: ['url'], description: 'Open a new tab owned by your lease (in the background, without taking window focus) and make it current.', params: { url: S },
@@ -40,14 +41,18 @@ export const TOOLS = [
   { name: 'tab_list', on: 'lease', description: 'List the tabs of your lease. Other tasks\' tabs and the user\'s own tabs are never visible.', params: {},
     run: async (broker, lease) => [...lease.tabs].map(([n, t]) => `${n === lease.current ? '→' : ' '} ${n}  ${t.title || ''}  ${t.url}`).join('\n') || 'no open tabs' },
   { name: 'tab_select', on: 'lease', args: ['tab'], required: ['tab'], description: 'Make another tab of your lease the current one.', params: { tab: S },
-    run: async (broker, lease, p) => { broker.tab(lease, p.tab); lease.current = p.tab; return `current tab is ${p.tab}`; } },
+    run: async (broker, lease, p) => { const t = broker.tab(lease, p.tab); lease.current = [...lease.tabs].find(([, x]) => x === t)[0]; return `current tab is ${lease.current}`; } },
   { name: 'tab_close', on: 'lease', args: ['tab'], description: 'Close one tab of your lease (default: the current one).', params: { tab: S },
     run: (broker, lease, p) => broker.closeTab(lease, p.tab) },
-  { name: 'tabs_all', on: 'lease', description: 'List every tab open in the browser, including the user\'s own and other tasks\', with who holds each. Read-only. Use it to find a tab the user asked you to take over.', params: {},
-    run: async (broker, lease) => (await broker.browserTabs(lease)).map((t) => `${t.id}  ${(t.holder || 'free').padEnd(22)}  ${(t.profile || '-').padEnd(10)}  ${t.title}  ${t.url}`).join('\n') || 'no tabs' },
+  { name: 'tabs_all', on: 'lease', description: 'List every tab open in the browser by window, with who holds each, its tags, which tab each window shows and which one the user is in now, and when each was opened or navigated. Read-only. Use it for "the tab I am on", "the tab I just opened", or a tab to take over.',
+    params: { changes: { ...B, description: 'Also list tabs opened, closed and navigated since your previous tabs_all.' } }, run: (broker, lease, p) => broker.tabsAll(lease, p) },
+  { name: 'tab_tag', on: 'lease', args: ['tag', 'tab'], required: ['tag'],
+    description: 'Put a lasting name on a tab, e.g. "goodnovel-contract", so you or a later task can find that exact tab again after it navigates, moves window, or changes lease. A closed tagged tab is reported as closed, with its last URL; the tag never moves to another tab by itself.',
+    params: { tag: S, tab: { ...S, description: 'Your tab (t1…), or any open tab by tabs_all id, tag, or a unique part of its URL or title. Default: your current tab.' }, remove: { ...B, description: 'Take the tag off.' } },
+    run: (broker, lease, p) => broker.tagTab(lease, p.tag, p.tab, p.remove) },
   { name: 'tab_take', on: 'lease', args: ['match'], required: ['match'],
     description: 'Take over a tab that is already open (for example one the user has open) instead of opening a new one. Only do this when the user asked for it or it clearly serves the task. A tab another task is using is refused unless steal is true. Taken-over tabs are left open when you release.',
-    params: { match: { ...S, description: 'Tab id from tabs_all, or a unique part of its URL or title.' }, steal: { ...B, description: 'Also take a tab another task is currently using (interrupts that task).' } }, aliases: { id: 'match', tab: 'match' },
+    params: { match: { ...S, description: 'Tab id or tag from tabs_all, or a unique part of its URL or title.' }, steal: { ...B, description: 'Also take a tab another task is currently using (interrupts that task).' } }, aliases: { id: 'match', tab: 'match' },
     run: (broker, lease, p) => broker.adoptTab(lease, p.match, p.steal) },
   { name: 'report_problem', on: 'broker', args: ['what'], required: ['what'],
     description: 'Record that this browser tool itself misbehaved (hang, wrong tab, wrong result, confusing error, missing capability). Not for website errors.',
@@ -132,7 +137,7 @@ export const PACKS = {
   core: ['acquire', 'release', 'tab_open', 'tab_close', 'tab_select', 'navigate', 'snapshot', 'click', 'fill', 'press', 'wait', 'handoff', 'eval', 'screenshot', 'report_problem'],
   page: ['tab_list', 'back', 'forward', 'reload', 'text', 'type', 'hover', 'scroll', 'upload', 'dialog', 'overlay', 'watch'],
   devtools: ['console', 'network', 'inject', 'inspect', 'audit'],
-  share: ['tabs_all', 'tab_take', 'activity'],
+  share: ['tabs_all', 'tab_take', 'tab_tag', 'activity'],
   device: ['emulate', 'geolocation', 'timezone', 'offline', 'pdf', 'record'],
   net: ['request', 'route', 'cookies', 'download'],
 };
@@ -202,6 +207,7 @@ function describe(name, p, tab) {
   const where = tab ? ` on ${tab.url.slice(0, 100)}` : '';
   if (name === 'navigate' || name === 'tab_open') return `${name} ${p.url || 'about:blank'}`;
   if (name === 'fill' || name === 'type') return `${name} ${p.target || 'focused element'} (${String(p.value ?? p.text ?? '').length} chars)${where}`;
+  if (name === 'tab_tag') return p.remove ? `removed tag "${p.tag}"` : `tagged ${p.tab || 'its current tab'} "${p.tag}"`;
   if (name === 'tab_take') return `took over tab "${p.match}"${p.steal ? ' (steal)' : ''}`;
   return `${name} ${p.target || p.key || p.action || p.tab || ''}`.trim() + where;
 }

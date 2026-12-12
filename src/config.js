@@ -15,6 +15,7 @@ export const LOG_FILE = path.join(HOME, 'daemon.log');
 export const AUDIT_FILE = path.join(HOME, 'audit.log');
 export const PROBLEMS_FILE = path.join(HOME, 'problems.md');
 export const HANDOVER_FILE = path.join(HOME, 'handover.json');   // leases and tabs passed from a daemon to its successor
+export const TAGS_FILE = path.join(HOME, 'tags.json');         // named tags on tabs, kept across leases and restarts
 // A named pipe / unix socket: reachable only by local processes of this user, never by a web page.
 const pipeId = process.env.TABHARBOR_HOME ? '-' + Buffer.from(HOME).toString('hex').slice(-16) : '';
 export const PIPE = process.platform === 'win32' ? `\\\\.\\pipe\\${NAME}-${os.userInfo().username}${pipeId}` : path.join(HOME, 'daemon.sock');
