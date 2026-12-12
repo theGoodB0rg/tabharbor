@@ -17,6 +17,11 @@ const KEYS = {
 const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Shift: 8 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** A wait condition in words ("selector #x", "text \"Saved\"", "url /done"), or null if none was given. */
+/** A url condition: with * it is a pattern for the whole address (* and ** both match any run of characters; ? is
+ *  literal, as in a query string), else any part of the address. */
+export const urlMatches = (href, pattern) => !pattern.includes('*') ? href.includes(pattern)
+  : new RegExp(`^${pattern.split(/\*+/).map((p) => p.replace(/[.+?^${}()|[\]\\/]/g, '\\$&')).join('.*')}$`).test(href);
+const urlVerb = (pattern, gone) => (pattern.includes('*') ? (gone ? 'no longer matches' : 'matches') : (gone ? 'no longer contains' : 'contains'));
 export const condition = ({ selector, text, url }) => (selector ? `selector ${selector}` : text ? `text ${JSON.stringify(text)}` : url ? `url ${JSON.stringify(url)}` : null);
 // In the page: does this field hold a secret (a password, a one-time code, a card number…)? Decides whether what is
 // typed into it may be logged (audit.js).
@@ -25,7 +30,14 @@ const SECRET_JS = `(el) => !!el && (el.type === 'password' || new RegExp(${JSON.
 const EFFECT = /^(Input\.|DOM\.setFileInputFiles|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog))/;
 
 // In-page helpers, prepended to functions that run inside the page.
+const FIX_DESYNC = ' Clear the field with fill "" and enter the text again with type; pick suggestions (mentions, autocomplete) with click on their snapshot ref, never with script.';
 const IN_PAGE = String.raw`
+  // What a React app holds for a controlled field (its props), or null when React does not control it.
+  function appValue(el) {
+    const k = el && Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+    const v = k && el[k].value;
+    return typeof v === 'string' ? v : null;
+  }
   function cssPath(el) {
     const parts = [];
     for (; el && el.nodeType === 1; el = el.parentElement) {
@@ -731,7 +743,7 @@ export class Tab {
       else if (value === '') await this.#key('Delete');
       else await this.#send('Input.insertText', { text: value });
     }
-    return `filled ${target}`;
+    return `filled ${target}${await this.#appMismatch(objectId, session)}`;
   }
 
   async type(text, target) {
@@ -743,7 +755,20 @@ export class Tab {
     }
     this.inputKind = await this.evaluate(`(${SECRET_JS})(document.activeElement) ? 'secret' : 'text'`).catch(() => null);
     await this.#send('Input.insertText', { text });
-    return `typed ${text.length} chars`;
+    const focused = (await this.#send('Runtime.evaluate', { expression: 'document.activeElement' }).catch(() => null))?.result?.objectId;
+    return `typed ${text.length} chars${focused ? await this.#appMismatch(focused) : ''}`;
+  }
+
+  /** A field can show text its page's app never took in (seen on a React comment box after a mention was picked by
+   *  script): the app then acts on its own value, so Send stays disabled and the next key may wipe the field. For a
+   *  React-controlled field the two are compared, and a difference is reported instead of a plain "typed". */
+  async #appMismatch(objectId, session) {
+    await sleep(50);   // React re-renders a controlled field within the input event; this covers a deferred update
+    const r = await this.#inPage(objectId, 'const a = appValue(this); return a === null || this.value === undefined || a === this.value ? null : [this.value, a];', [], session).catch(() => null);
+    if (!r) return '';
+    const end = (v) => JSON.stringify(v.length > 80 ? '…' + v.slice(-80) : v);
+    const values = this.inputKind === 'secret' ? '' : `: the field shows ${end(r[0])}, the app holds ${end(r[1])}`;   // a secret is never echoed
+    return `\nThe page's app does not hold what this field shows${values}. It will act on its own value (a Send button may stay disabled; the next key may reset the field).${FIX_DESYNC}`;
   }
 
   async press(combo) {
@@ -784,9 +809,9 @@ export class Tab {
     const cond = { selector, text, url, gone };
     if (!condition(cond)) throw new Err('bad_args', 'wait needs one of: ms, text, selector, url');
     for (const deadline = Date.now() + timeoutMs; ;) {
-      if (await this.met(cond)) return url ? `url ${gone ? 'no longer contains' : 'contains'} ${JSON.stringify(url)}: ${this.url}` : `${condition(cond)} ${gone ? 'is gone' : 'is present'}`;
+      if (await this.met(cond)) return url ? `url ${urlVerb(url, gone)} ${JSON.stringify(url)}: ${this.url}` : `${condition(cond)} ${gone ? 'is gone' : 'is present'}`;
       if (Date.now() > deadline) {
-        if (url) throw new Err('timeout', `Waited ${timeoutMs}ms for the address to ${gone ? 'stop containing' : 'contain'} ${JSON.stringify(url)}; it is ${this.url}`);
+        if (url) throw new Err('timeout', `Waited ${timeoutMs}ms until the address ${urlVerb(url, gone)} ${JSON.stringify(url)}; it is ${this.url}${url.includes('*') ? ' (a pattern with * must match the whole address)' : ''}`);
         throw new Err('timeout', `Waited ${timeoutMs}ms for ${condition(cond)} to ${gone ? 'go away' : 'appear'}; it did not.${await this.#waitDiagnosis(selector, text)}`);
       }
       await sleep(url ? 200 : 150);
@@ -796,7 +821,7 @@ export class Tab {
    *  the opposite). The address is known without asking the page, which may be mid-navigation. */
   async met({ selector, text, url, gone }) {
     this.#alive();
-    if (url) { await this.refreshInfo(); return this.url.includes(url) === !gone; }
+    if (url) { await this.refreshInfo(); return urlMatches(this.url, url) === !gone; }
     const cond = selector ? `(() => { ${IN_PAGE}
  return findAll(${JSON.stringify(selector)}).length > 0; })()`
       : `!!document.body && document.body.innerText.includes(${JSON.stringify(text)})`;

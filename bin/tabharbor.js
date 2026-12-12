@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TOOLS, TOOL } from '../src/tools.js';
+import { GUIDE, TOOLS, TOOL } from '../src/tools.js';
 import { Client } from '../src/client.js';
 import { AUDIT_FILE, CONFIG_FILE, HOME, LOG_FILE, PROBLEMS_FILE, findChrome, loadConfig } from '../src/config.js';
 import { Audit } from '../src/audit.js';
@@ -33,7 +33,7 @@ Agent commands (the same tools the MCP server exposes):
   tabharbor acquire <task> [--browser <name>|isolated] [--owner-pid <pid>] [-q]
   tabharbor <tool> [args] --lease <id>        (or set TABHARBOR_LEASE)
 
-${TOOLS.filter((t) => t.name !== 'acquire').map((t) => `  ${(t.name + ' ' + (t.args || []).map((a) => `<${a}>`).join(' ')).padEnd(26)} ${firstSentence(t.description)}`).join('\n')}
+${GUIDE.map((g) => `${g.title}:\n${g.tools.filter((n) => n !== 'acquire').map((n) => TOOL.get(n)).map((t) => `  ${(t.name + ' ' + (t.args || []).map((a) => `<${a}>`).join(' ')).padEnd(26)} ${firstSentence(t.description)}`).join('\n')}`).join('\n\n')}
 
 Options are --name value (camelCase or kebab-case). --json prints the raw result.
 tabharbor help <tool> shows every option of one tool.

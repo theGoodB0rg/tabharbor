@@ -1048,3 +1048,16 @@ test('tab tags: a named tab is found again after navigation and across leases; w
   assert.match(await call(1, 'tab_tag', { lease: c, tag: 'gn-contract', remove: true }), /removed/);
   await call(1, 'release', { lease: c });
 });
+
+test('a field whose app did not take the typed text says so; wait url takes a * pattern for the whole address', async () => {
+  const l = await acquire(1, 'appfield');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/appfield` });
+  assert.equal(await call(1, 'type', { lease: l, target: '#synced', text: 'hello' }), 'typed 5 chars');
+  assert.equal(await call(1, 'fill', { lease: l, target: '#synced', value: 'bye' }), 'filled #synced');
+  assert.match(await call(1, 'type', { lease: l, target: '#stuck', text: 'thanks' }), /typed 6 chars\nThe page's app does not hold what this field shows: the field shows "thanks", the app holds "".+fill ""/);
+  assert.match(await call(1, 'fill', { lease: l, target: '#stuck', value: 'x' }), /filled #stuck\nThe page's app does not hold/);
+  assert.match(await call(1, 'wait', { lease: l, url: '*/appfield' }), /url matches "\*\/appfield"/);
+  assert.match(await call(1, 'wait', { lease: l, url: 'appfield' }), /url contains/);
+  await assert.rejects(call(1, 'wait', { lease: l, url: '*/app', timeoutMs: 500 }), (e) => e.code === 'timeout' && /must match the whole address/.test(e.message));
+  await call(1, 'release', { lease: l });
+});

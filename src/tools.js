@@ -85,7 +85,7 @@ export const TOOLS = [
   { name: 'hover', on: 'tab', args: ['target'], required: ['target'], description: 'Move the mouse over an element.', params: { target: TARGET }, run: (t, p) => t.hover(p.target) },
   { name: 'scroll', on: 'tab', description: 'Scroll an element into view (target) or the page by pixels (dy / dx).', params: { target: TARGET, dy: N, dx: N }, aliases: { by: 'dy', y: 'dy', x: 'dx' }, run: (t, p) => t.scroll(p) },
   { name: 'wait', on: 'tab', description: 'Wait for text, a selector, or a URL to appear (or go away with gone:true), or for a fixed time.',
-    params: { text: S, selector: S, url: { ...S, description: 'Part of the address the tab should reach, e.g. after a sign-in redirect.' }, gone: B, ms: N, timeoutMs: N }, aliases: { timeout: 'timeoutMs', urlContains: 'url' }, run: (t, p) => t.wait(p) },
+    params: { text: S, selector: S, url: { ...S, description: 'Part of the address the tab should reach (e.g. after a sign-in redirect), or a pattern for the whole address with * (e.g. "https://*.example.com/*/done*").' }, gone: B, ms: N, timeoutMs: N }, aliases: { timeout: 'timeoutMs', urlContains: 'url' }, run: (t, p) => t.wait(p) },
   { name: 'handoff', on: 'tab', description: 'Hand your tab to the user for a step only they can do (a captcha, a sign-in, an approval, details you must not know) and wait. The tab comes to the front with a note showing ask, and the user gets a desktop notification. Ends when the user presses Done (or declines) in the note, or when text, selector or url (as in wait) is reached. After minutes (default 4) it returns "still waiting": call it again to keep waiting. Until it ends, your actions on the tab are refused; cancel:true takes it back.',
     params: { ask: { ...S, description: 'What the user should do, in a sentence or two.' }, text: S, selector: S, url: S, gone: B, minutes: { ...N, description: 'How long this call waits before returning "still waiting" (default 4, at most 10).' }, cancel: B },
     aliases: { message: 'ask', prompt: 'ask', instructions: 'ask' }, run: (t, p, cfg, lease) => handoff(t, p, cfg, lease) },
@@ -142,7 +142,23 @@ export const PACKS = {
   net: ['request', 'route', 'cookies', 'download'],
 };
 
+// What Tabharbor can do, by purpose: the one map the MCP instructions and the CLI help are both built from, so an
+// agent learns every capability (including getting the user to act) without a schema for each. Kept terse: the MCP
+// instructions are paid for in every session. Every tool is in exactly one group (checked below).
+export const GUIDE = [
+  ['Your own tabs', 'acquire, release (keep: leave a tab open for the user), tab_open, tab_list, tab_select, tab_close'],
+  ['Read and act on a page', 'navigate, back, forward, reload, snapshot, text, screenshot, click, fill, type, press, hover, scroll, wait, upload, dialog, eval'],
+  ['The user\'s tabs', 'tabs_all (the one they are in; changes), tab_take (only when asked), tab_tag (lasting name)'],
+  ['Get the user to act', 'handoff (a step only they can do: captcha, sign-in, payment, secrets; you wait), overlay (a note on their screen under their field), watch (follow them as they work)'],
+  ['Other agents', 'activity (check before changing shared state)'],
+  ['DevTools', 'console, network, inspect, audit, inject'],
+  ['Network and files', 'request, route, cookies, download, pdf'],
+  ['Devices and video', 'emulate, geolocation, timezone, offline, record'],
+  ['This tool misbehaved', 'report_problem'],
+].map(([title, text]) => ({ title, text, tools: [...text.replace(/\([^)]*\)/g, '').matchAll(/[a-z_]+/g)].map((m) => m[0]).filter((w) => TOOLS.some((t) => t.name === w)) }));
+
 for (const t of TOOLS) {
+  if (GUIDE.filter((g) => g.tools.includes(t.name)).length !== 1) throw new Error(`Tool ${t.name} must be in exactly one GUIDE group.`);
   t.pack = Object.keys(PACKS).find((p) => PACKS[p].includes(t.name));
   if (!t.pack) throw new Error(`Tool ${t.name} is not assigned to a pack.`);
   if (t.on !== 'broker') t.params = { ...t.params, ...LEASE, ...(t.on === 'tab' ? TAB : {}) };

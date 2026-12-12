@@ -69,6 +69,9 @@ const PAGES = {
     <div role="link" id="dead">A row that ignores clicks</div><div role="link" id="live" onclick="location.hash = 'thread'; document.getElementById('main').innerHTML = '<h1>Thread open</h1>'">A row that opens</div></div>
     <script>let i = 0; setInterval(() => { const t = document.getElementById('tick'); t.style.width = (i++ % 9) + 'px'; t.append(document.createElement('i')); t.firstChild?.remove(); }, 40);
     setInterval(() => fetch('/page?id=poll').catch(() => {}), 300);</script>`,
+  // Two fields as a React app holds them (props on the element): one app takes typed text in, the other does not.
+  '/appfield': () => `<title>appfield</title><textarea id="synced" aria-label="Synced"></textarea><textarea id="stuck" aria-label="Stuck"></textarea>
+    <script>for (const el of document.querySelectorAll('textarea')) { el.__reactProps$t = { value: '' }; el.addEventListener('input', () => { if (el.id === 'synced') el.__reactProps$t = { value: el.value }; }); }</script>`,
   '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);
