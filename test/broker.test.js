@@ -1061,3 +1061,95 @@ test('a field whose app did not take the typed text says so; wait url takes a * 
   await assert.rejects(call(1, 'wait', { lease: l, url: '*/app', timeoutMs: 500 }), (e) => e.code === 'timeout' && /must match the whole address/.test(e.message));
   await call(1, 'release', { lease: l });
 });
+
+test('a url condition is matched before the "?": a sign-in page that carries the address to return to has not reached it', async () => {
+  const { urlMatches } = await import('../src/tab.js');
+  assert.equal(urlMatches('https://accounts.google.com/step?continue=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F2%2F', 'mail.google.com/mail/u/2'), false);
+  assert.equal(urlMatches('https://accounts.google.com/v3/signin?continue=https://mail.google.com/mail/u/2/?view=cm', 'mail.google.com/mail/u/2'), false);
+  assert.equal(urlMatches('https://mail.google.com/mail/u/2/?view=cm', 'mail.google.com/mail/u/2'), true);
+  assert.equal(urlMatches('https://x.test/list?tab=done', 'tab=done'), true, 'a part with = is meant for the query string');
+  const l = await acquire(1, 'url-query');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/page?id=1&continue=https://mail.example.com/inbox` });
+  await assert.rejects(call(1, 'wait', { lease: l, url: 'mail.example.com/inbox', timeoutMs: 600 }), (e) => e.code === 'timeout' && /only after the "\?"/.test(e.message));
+  assert.match(await call(1, 'wait', { lease: l, url: '/page' }), /url contains/);
+  await call(1, 'release', { lease: l });
+});
+
+test('a click that only sends a request names it, on a page that polls by itself; text is found across neighbouring elements', async () => {
+  const l = await acquire(1, 'busy-save');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/busysave` });
+  await sleep(800);   // the page has been polling for a while, as a real one has
+  for (let i = 0; i < 2; i++) assert.match(await call(1, 'click', { lease: l, target: '#save' }), /^clicked #save\nThe page did not change; the click made it send: POST \/api 200$/);
+  await call(1, 'navigate', { lease: l, url: `${site.url}/cells` });
+  assert.match(await call(1, 'click', { lease: l, target: 'text=Ada Lovelace 10:32' }), /^clicked/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'opened');
+  assert.match(await call(1, 'hover', { lease: l, target: '[role=gridcell]:has-text("Ada Lovelace 10:32 See you then")' }), /hovering/);
+  await call(1, 'release', { lease: l });
+});
+
+test('frames of the same site: a selector that only matches inside one says how to reach it, and a chain reads, clicks and uploads there', async () => {
+  const file = path.join(TMP, 'avatar.jpg'); fs.writeFileSync(file, 'jpg');
+  const l = await acquire(1, 'frames');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/frames` });
+  await until(() => call(1, 'eval', { lease: l, js: 'document.querySelectorAll("iframe")[1].contentDocument?.readyState === "complete"' }).then((v) => v === 'true'));
+  await assert.rejects(call(1, 'click', { lease: l, target: '#pick' }), (e) => e.code === 'not_found' && e.message.includes('It is inside a frame: use "iframe[title=\\"picture\\"] >> #pick"'));
+  await assert.rejects(call(1, 'wait', { lease: l, selector: '#pick', timeoutMs: 400 }), (e) => /it IS inside a frame.*iframe\[title=\\"picture\\"\] >> #pick/.test(e.message));
+  assert.match(await call(1, 'wait', { lease: l, selector: 'iframe[title=picture] >> #pick' }), /is present/);
+  // "iframe" alone matches both: the one read is named, and so is the other.
+  const both = await call(1, 'snapshot', { lease: l, within: 'iframe' });
+  assert.match(both, /2 frames match; this is match 1 \(iframe\[title="feedback"\]\)\. To read another, name it: iframe\[title="picture"\]\./);
+  const dlg = await call(1, 'snapshot', { lease: l, within: 'iframe[title=picture] >> body' });
+  assert.match(dlg, /Upload from Device/); assert.doesNotMatch(dlg, /Page feedback/);
+  // The dialog's button opens a file chooser for a hidden input: the file goes through the chooser, or straight to the input.
+  assert.match(await call(1, 'upload', { lease: l, target: 'iframe[title=picture] >> #pick', files: [file] }), /attached 1 file\(s\) through the file chooser/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.querySelectorAll("iframe")[1].contentDocument.title' }), 'got avatar.jpg');
+  assert.match(await call(1, 'upload', { lease: l, target: 'iframe[title=picture] >> input[type=file]', files: [file] }), /attached 1 file\(s\) to/);
+  await call(1, 'release', { lease: l });
+});
+
+test('upload through the button that opens a file chooser; a button that opens none says so', async () => {
+  const file = path.join(TMP, 'cover.jpg'); fs.writeFileSync(file, 'jpg');
+  const l = await acquire(1, 'chooser');
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/chooser` });
+  assert.match(await call(1, 'upload', { lease: l, target: 'text=Upload file', files: [file] }), /through the file chooser that text=Upload file opened/);
+  assert.equal(await call(1, 'eval', { lease: l, js: 'document.title' }), 'applied cover.jpg');
+  await assert.rejects(call(1, 'upload', { lease: l, target: '#btn', files: [file, file] }), (e) => e.code === 'bad_args' && /takes one file/.test(e.message));
+  await assert.rejects(call(1, 'upload', { lease: l, target: '#inert', files: [file] }), (e) => e.code === 'no_file_chooser' && /Nothing was attached|nothing was attached/.test(e.message));
+  assert.match(await call(1, 'upload', { lease: l, target: '#decoy', files: [file] }), /attached 1 file\(s\) to #decoy/);
+  await call(1, 'release', { lease: l });
+});
+
+test('release says a taken-over tab was left open; a lease is not ended for the time the PC was asleep; its end is explained', async () => {
+  const id = await human.open(`${site.url}/page?id=theirs`);
+  const l = await acquire(1, 'taker');
+  await call(1, 'tab_take', { lease: l, match: 'id=theirs' });
+  assert.match(await call(1, 'release', { lease: l }), new RegExp(`^released; taken-over tabs left open as they were: t1 \\(${id.slice(0, 6).toLowerCase()}\\); this lease had opened no tabs of its own$`));
+  await human.send('Target.closeTarget', { targetId: id });
+  // The clock jumps an hour while this process "did not run": the lease has a 1 min idle limit and must survive.
+  const s = await acquire(1, 'sleeper', { ttlMinutes: 1 });
+  const real = Date.now; Date.now = () => real() + 3600000;
+  try { await sleep(6000); } finally { Date.now = real; }
+  assert.ok(broker.leases.has(s), 'time asleep is not idle time');
+  await call(1, 'release', { lease: s });
+  // A lease that did expire: the next call without a lease id says when and why, not just "none is active".
+  await acquire(56, 'short', { ttlMinutes: 0.02 });
+  await until(() => ![...broker.leases.values()].some((x) => x.task === 'short'), 15000, 'short lease expired');
+  await assert.rejects(call(56, 'tab_list', {}), (e) => e.code === 'no_lease' && /yours for task "short" ended at .*expired after/.test(e.message));
+});
+
+test('download: a connection that drops mid-file is continued from where it stopped; a blob the page may not read is saved by Chrome', async () => {
+  const dir = path.join(TMP, 'downloads2');
+  const l = await acquire(1, 'dl-drop', { browser: 'isolated' });
+  await call(1, 'tab_open', { lease: l, url: `${site.url}/csp` });
+  const out = path.join(dir, 'audio.mp3');
+  assert.match(await call(1, 'download', { lease: l, url: `${site.url}/drop`, path: out }), /saved .*audio\.mp3 .*the connection dropped 1 time\(s\) and the file was continued/);
+  const b = fs.readFileSync(out);
+  assert.equal(b.length, 600000); assert.equal(b[199999], 1); assert.equal(b[200000], 2);
+  await assert.rejects(call(1, 'download', { lease: l, url: `${site.url}/drop?norange`, path: path.join(dir, 'no.mp3') }), (e) => e.code === 'download_failed' && /does not continue a file part-way/.test(e.message));
+  assert.equal(fs.existsSync(path.join(dir, 'no.mp3')), false);
+  const blob = await call(1, 'eval', { lease: l, js: 'window.__u = URL.createObjectURL(new Blob(["kept in page"], { type: "text/plain" }))' });
+  const saved = await call(1, 'download', { lease: l, url: blob, path: path.join(dir, 'blob.txt') });
+  assert.match(saved, /saved .*blob\.txt .*security policy \(connect-src\) forbids script to read blob: links/);
+  assert.equal(fs.readFileSync(path.join(dir, 'blob.txt'), 'utf8'), 'kept in page');
+  await call(1, 'release', { lease: l });
+});

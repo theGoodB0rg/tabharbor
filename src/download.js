@@ -7,13 +7,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { once } from 'node:events';
 import { Err } from './errors.js';
 import { checkScope, checkUrl, headerFor, outputPath, rateWait } from './policy.js';
 import { HOME } from './config.js';
 
-const MAX_HOPS = 10;
+const MAX_HOPS = 10, MAX_RESUMES = 3;
 // URLs that name a file. Opened in the browser, they are what download managers (IDM's extension) watch for and take,
 // with a dialog on the user's screen, whatever Tabharbor does inside the tab. So they are not opened in the browser:
 // the daemon fetches them with the tab's login, where no browser extension can see the request.
@@ -68,14 +67,15 @@ export async function download(tab, { path: out, url, target, timeoutMs = 15000 
       return u && !/^javascript:/i.test(u) && u.split('#')[0] !== location.href.split('#')[0] ? u : null;`);
     if (!url) return clickDownload(tab, target, timeoutMs, { dest, out, cfg, lease });
   }
-  return (await save(tab, url, { dest, out, cfg, lease })).text;
+  // A blob the page's own security policy forbids script to read is saved by Chrome instead (see blobViaChrome).
+  return (await save(tab, url, { dest, out, cfg, lease }).catch((e) => { if (e.code !== 'blob_blocked') throw e; return blobViaChrome(tab, url, e.directive, { dest, out }); })).text;
 }
 
 /** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name).
  *  Returns { file, type, text }, or null when onlyFile is set and the answer is a page. */
 async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
   url = new URL(url, tab.url).href;
-  const res = await fetchWithSession(tab, url, cfg, lease);
+  let res = await fetchWithSession(tab, url, cfg, lease);
   // Asked for a file but given a page (a sign-in wall, an error page): the caller opens it in the tab instead.
   if (onlyFile && /html|xhtml/i.test(res.headers.get('content-type') || '')) { await res.body?.cancel().catch(() => {}); return null; }
   const max = cfg.maxDownloadMB * 1048576;
@@ -83,19 +83,34 @@ async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
   const file = isFolder(dest, out) ? freeName(dest, fileName(res.headers.get('content-disposition'), url)) : dest;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const part = `${file}.part`;
-  let bytes = 0;
+  const type = res.headers.get('content-type') || 'unknown type', total = Number(res.headers.get('content-length')) || 0;
+  let bytes = 0, resumed = 0;
+  const sink = fs.createWriteStream(part, { mode: 0o600 });
   try {
-    await pipeline(Readable.fromWeb(res.body), async function* (src) {
-      for await (const chunk of src) {
-        bytes += chunk.length;
-        if (bytes > max) throw new Err('too_large', `The file is over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB); nothing was kept.`);
-        yield chunk;
+    for (;;) {
+      try {
+        for await (const chunk of res.body) {
+          bytes += chunk.length;
+          if (bytes > max) throw new Err('too_large', `The file is over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB); nothing was kept.`);
+          if (!sink.write(chunk)) await once(sink, 'drain');
+        }
+        break;
+      } catch (e) {
+        if (e instanceof Err) throw e;
+        // The connection ended in the middle of the file (seen on a 7 MB Drive audio link, reported only as
+        // "terminated"). What has arrived is kept and the rest is asked for from that byte on, a few times.
+        const why = e.name === 'TimeoutError' ? 'it took over 5 minutes' : `the connection dropped (${e.cause?.code || e.cause?.message || e.message})`;
+        const got = `${mb(bytes)}${total ? ` of ${mb(total)}` : ''} had arrived from ${new URL(url).host}`;
+        if (!/^https?:/.test(url) || !bytes || resumed >= MAX_RESUMES) throw new Err('download_failed', `${why} when ${got}${resumed ? `, after ${resumed} resume(s)` : ''}. Nothing was kept. Call download again; if the link is signed or single-use, get a fresh one from the page first.`);
+        resumed++;
+        res = await fetchWithSession(tab, url, cfg, lease, { range: `bytes=${bytes}-` });
+        if (res.status !== 206) { await res.body?.cancel().catch(() => {}); throw new Err('download_failed', `${why} when ${got}, and the server does not continue a file part-way (it answered ${res.status} to a Range request). Nothing was kept. Call download again.`); }
       }
-    }, fs.createWriteStream(part, { mode: 0o600 }));
+    }
+    await new Promise((ok, no) => { sink.once('error', no); sink.end(ok); });
     fs.renameSync(part, file);
-  } catch (e) { fs.rmSync(part, { force: true }); throw e; }
-  const type = res.headers.get('content-type') || 'unknown type';
-  return { file, type, text: `saved ${file} (${mb(bytes)}, ${type}) from ${new URL(url).host || url.slice(0, 30)}` };
+  } catch (e) { sink.destroy(); fs.rmSync(part, { force: true }); throw e; }
+  return { file, type, text: `saved ${file} (${mb(bytes)}, ${type}) from ${new URL(url).host || url.slice(0, 30)}${resumed ? `; the connection dropped ${resumed} time(s) and the file was continued from where it stopped` : ''}` };
 }
 
 // Pages often revoke a blob: link the moment they have clicked it, so it is held for a minute and can still be read.
@@ -129,18 +144,41 @@ async function clickDownload(tab, target, timeoutMs, ctx) {
     }
     // Fetching it again failed (a single-use link, a blob already gone): Chrome's own copy is the file.
     if (!chrome.get(d.guid)) throw failure;
-    const done = await until(() => (chrome.get(d.guid)?.state !== 'inProgress' ? chrome.get(d.guid) : null), Math.max(timeoutMs, 120000));
-    const from = done?.state === 'completed' && (done.filePath || guessPath(tab, done.name));
-    if (from && fs.existsSync(from)) {
-      const file = isFolder(ctx.dest, ctx.out) ? freeName(ctx.dest, done.name || path.basename(from)) : ctx.dest;
-      fs.copyFileSync(from, file);
-      if (tab.isolated) fs.rmSync(from, { force: true });   // Tabharbor's own temp copy
-      return `saved ${file} (${mb(fs.statSync(file).size)}) from Chrome's own download of it${tab.isolated ? '' : ` (${from})`}; fetching it again failed: ${firstLine(failure.message)}`;
-    }
+    const { done, saved: copy } = await chromeCopy(tab, chrome, d.guid, ctx, timeoutMs);
+    if (copy) return `${copy}; fetching it again failed: ${firstLine(failure.message)}`;
     if (done?.state === 'canceled') throw new Err('download_failed', `${firstLine(failure.message)} Chrome's own download of it was cancelled as well${tab.isolated ? '' : `, by something outside the page. ${who(tab)}`}`);
     if (done?.state === 'completed') throw new Err('download_failed', `${firstLine(failure.message)} Chrome did save the file itself${done.name ? ` as ${done.name}` : ''}, in its download folder.`);
     throw failure;
   } finally { chrome.stop(); tab.fileWaiter = null; }
+}
+
+/** Wait for a download Chrome is doing itself and copy the file it saved to where the caller asked for it.
+ *  Returns { done: Chrome's last word on it, saved: the result text, or undefined when there is no file }. */
+async function chromeCopy(tab, chrome, guid, ctx, timeoutMs) {
+  const done = await until(() => (chrome.get(guid)?.state !== 'inProgress' ? chrome.get(guid) : null), Math.max(timeoutMs, 120000));
+  const from = done?.state === 'completed' && (done.filePath || guessPath(tab, done.name));
+  if (!from || !fs.existsSync(from)) return { done };
+  const file = isFolder(ctx.dest, ctx.out) ? freeName(ctx.dest, done.name || path.basename(from)) : ctx.dest;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.copyFileSync(from, file);
+  if (tab.isolated) fs.rmSync(from, { force: true });   // Tabharbor's own temp copy
+  return { done, saved: `saved ${file} (${mb(fs.statSync(file).size)}) from Chrome's own download of it${tab.isolated ? '' : ` (${from})`}` };
+}
+
+/** A blob the page's own security policy forbids script to read (Gemini: connect-src without blob:, so fetch of a
+ *  live blob fails) is saved the way the page itself would: a download link is clicked and Chrome writes the file. */
+async function blobViaChrome(tab, url, directive, ctx) {
+  url = new URL(url, tab.url).href;
+  const chrome = await watchDownloads(tab);
+  try {
+    await tab.evaluate(`(() => { const a = document.createElement('a'); a.href = ${JSON.stringify(url)}; a.download = ${JSON.stringify(isFolder(ctx.dest, ctx.out) ? 'download' : path.basename(ctx.dest))}; a.style.display = 'none'; document.documentElement.append(a); a.click(); a.remove(); })()`);
+    const d = await until(() => chrome.find(), 10000);
+    const why = `This page's security policy (${directive}) forbids script to read blob: links, so ${url} was handed to Chrome to download`;
+    if (!d) throw new Err('download_failed', `${why}, and Chrome started no download for it. The blob is still in the page: draw it to a canvas and return canvas.toDataURL() from eval for an image, or read it with the page's own code.`);
+    const { done, saved } = await chromeCopy(tab, chrome, d.guid, ctx, 15000);
+    if (!saved) throw new Err('download_failed', `${why}, and that download ended as ${done?.state || 'unfinished'} with no file.`);
+    return { text: `${saved}. ${why}.` };
+  } finally { chrome.stop(); }
 }
 
 /** Move a file the interceptor already saved to where the caller asked for it. */
@@ -198,7 +236,7 @@ async function until(fn, ms) {
 
 /** GET a URL the way the tab would: its cookies for that URL, its user agent, and a referrer no more detailed than a
  *  browser would send. data: URLs are decoded; blob: URLs only exist inside the page, so they are read there. */
-async function fetchWithSession(tab, url, cfg, lease) {
+async function fetchWithSession(tab, url, cfg, lease, extra = {}) {
   if (url.startsWith('blob:')) return fetchBlob(tab, url, cfg);
   if (url.startsWith('data:')) return fetch(url);
   const ua = await tab.evaluate('navigator.userAgent').catch(() => undefined);
@@ -208,7 +246,7 @@ async function fetchWithSession(tab, url, cfg, lease) {
     checkUrl(cfg, url, 'download'); checkScope(lease, url, 'download');
     await rateWait(lease);
     const { cookies } = await tab.send('Network.getCookies', { urls: [url] });
-    const headers = { ...(ua && { 'user-agent': ua }), ...(cookies.length && { cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }), ...referrer(tab.url, u), ...headerFor(lease?.header, lease?.allowed, url) };
+    const headers = { ...(ua && { 'user-agent': ua }), ...(cookies.length && { cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }), ...referrer(tab.url, u), ...headerFor(lease?.header, lease?.allowed, url), ...extra };
     let res;
     try { res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(300000) }); }
     catch (e) { throw new Err('download_failed', `Could not fetch ${u.host}: ${e.cause?.code || e.message}`); }
@@ -221,12 +259,22 @@ async function fetchWithSession(tab, url, cfg, lease) {
 }
 
 async function fetchBlob(tab, url, cfg) {
+  // A failed read has two causes that look the same to script ("Failed to fetch"): the link was revoked, or the
+  // page's Content-Security-Policy does not let script fetch blob: at all. The policy violation event tells them apart.
   const r = await tab.evaluate(`(async () => {
-    const b = await (await fetch(${JSON.stringify(url)})).blob();
-    if (b.size > ${cfg.maxDownloadMB * 1048576}) return { tooLarge: b.size };
-    const data = await new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = no; f.readAsDataURL(b); });
-    return { data, type: b.type };
-  })()`).catch((e) => { throw new Err('download_failed', `The page no longer holds ${url}: it revoked the blob link, or the page that made it is gone.`); });
+    let csp = null;
+    const seen = (e) => { if (String(e.blockedURI).startsWith('blob')) csp = e.effectiveDirective || e.violatedDirective; };
+    document.addEventListener('securitypolicyviolation', seen);
+    try {
+      const b = await (await fetch(${JSON.stringify(url)})).blob();
+      if (b.size > ${cfg.maxDownloadMB * 1048576}) return { tooLarge: b.size };
+      const data = await new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = no; f.readAsDataURL(b); });
+      return { data, type: b.type };
+    } catch (e) { await new Promise((r) => setTimeout(r, 100)); return { failed: String(e.message || e), csp }; }
+    finally { document.removeEventListener('securitypolicyviolation', seen); }
+  })()`);
+  if (r.csp) throw Object.assign(new Err('blob_blocked', `This page's security policy (${r.csp}) forbids script to read blob: links, so ${url} cannot be read in the page.`), { directive: r.csp });
+  if (r.failed) throw new Err('download_failed', `The page no longer holds ${url}: it revoked the blob link, or the page that made it is gone (${r.failed}). A blob link only works in the tab and page that created it.`);
   if (r.tooLarge) throw new Err('too_large', `The file is ${mb(r.tooLarge)}, over the ${cfg.maxDownloadMB} MB limit (maxDownloadMB).`);
   return fetch(r.data);
 }

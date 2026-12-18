@@ -17,7 +17,7 @@ import { explainWrite } from './writeguard.js';
 const S = { type: 'string' }, N = { type: 'number' }, B = { type: 'boolean' };
 const LEASE = { lease: { ...S, description: 'Lease id. Optional if you hold exactly one.' } };
 const TAB = { tab: { ...S, description: 'Your tab (t1, t2…). Default: current.' } };
-const TARGET = { ...S, description: 'Snapshot ref (e12) or selector: CSS, text=Save, button:has-text("Save"), "form >> nth=1".' };
+const TARGET = { ...S, description: 'Snapshot ref (e12) or selector: CSS, text=Save, button:has-text("Save"), "form >> nth=1"; into a frame of the same site: "iframe[title=Pay] >> #card".' };
 
 // `args` = positional order for the CLI. `on: 'tab'` handlers receive (tab, params); `on: 'lease'` receive (broker, lease, params).
 // `pins(params)`: true when the call leaves state on the tab's session that a daemon restart would drop, so restarts
@@ -31,8 +31,11 @@ export const TOOLS = [
   { name: 'release', on: 'lease', description: 'Finish the task: closes every tab this lease opened and frees it. When the result is a tab for the user, pass keep to leave it open for them instead of holding the lease. A tab still handed to the user (handoff) is always left open.',
     params: { keep: { type: 'array', items: S, description: 'Your tabs (t1, t2…) to hand to the user: left open, owned by no task.' } },
     run: async (broker, lease, p) => {
-      const { kept, moved } = await broker.release(lease.id, 'released', [...new Set([].concat(p.keep || []))]);
-      return (kept.length ? `released; left open for the user: ${kept.join(', ')}; every other tab of this lease is closed` : 'released; all tabs of this lease are closed')
+      const { kept, moved, left, closed } = await broker.release(lease.id, 'released', [...new Set([].concat(p.keep || []))]);
+      // Taken-over tabs are not closed, and saying "all closed" of them sent an agent back to check.
+      const took = left.length ? `; taken-over tabs left open as they were: ${left.join(', ')}` : '';
+      return (kept.length ? `released; left open for the user: ${kept.join(', ')}${took}; every other tab of this lease is closed`
+        : left.length ? `released${took}; ${closed ? `the ${closed} tab(s) this lease opened are closed` : 'this lease had opened no tabs of its own'}` : 'released; all tabs of this lease are closed')
         + (moved.length ? `\nTaken-over tabs left on a different page than the user had: ${moved.join('; ')}.` : '');
     } },
 
@@ -104,7 +107,7 @@ export const TOOLS = [
       fs.writeFileSync(out, Buffer.from(data, 'base64'));
       return `saved ${out}`;
     } },
-  { name: 'upload', on: 'tab', args: ['target', 'files'], required: ['target', 'files'], description: 'Attach local files to a file input.', params: { target: TARGET, files: { type: 'array', items: S, description: 'Absolute file paths.' } },
+  { name: 'upload', on: 'tab', args: ['target', 'files'], required: ['target', 'files'], description: 'Attach local files to a file input, or to the button that opens a file chooser (use the button when the page ignores files set on its input).', params: { target: TARGET, files: { type: 'array', items: S, description: 'Absolute file paths.' } },
     run: (t, p) => t.upload(p.target, [].concat(p.files)) },
   { name: 'dialog', on: 'tab', args: ['action'], required: ['action'], description: 'Answer a confirm/prompt dialog that is blocking the tab.', params: { action: { ...S, enum: ['accept', 'dismiss'] }, text: { ...S, description: 'Text for a prompt dialog.' } },
     run: (t, p) => t.answerDialog(p.action === 'accept', p.text) },

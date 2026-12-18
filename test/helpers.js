@@ -72,6 +72,19 @@ const PAGES = {
   // Two fields as a React app holds them (props on the element): one app takes typed text in, the other does not.
   '/appfield': () => `<title>appfield</title><textarea id="synced" aria-label="Synced"></textarea><textarea id="stuck" aria-label="Stuck"></textarea>
     <script>for (const el of document.querySelectorAll('textarea')) { el.__reactProps$t = { value: '' }; el.addEventListener('input', () => { if (el.id === 'synced') el.__reactProps$t = { value: el.value }; }); }</script>`,
+  // A page that polls and animates by itself, with a Save that only sends a request (no markup changes).
+  '/busysave': () => `<title>busysave</title><span id="tick"></span><button id="save" onclick="fetch('/api', { method: 'POST', body: 'x' })">SAVE</button>
+    <script>let i = 0; setInterval(() => { const t = document.getElementById('tick'); t.style.width = (i++ % 9) + 'px'; t.append(document.createElement('i')); t.firstChild?.remove(); }, 40);
+    setInterval(() => fetch('/page?id=poll').catch(() => {}), 300);</script>`,
+  // A button that opens a file chooser on an input the page makes on the spot, beside an input nothing listens to.
+  '/chooser': () => `<title>chooser</title><input type="file" id="decoy" hidden><button id="btn" onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => { document.title = 'applied ' + i.files[0].name; }; i.click()">Upload file</button><button id="inert">Nothing</button>`,
+  // Two frames of the same site: a feedback box first, then a dialog with a button and its hidden file input.
+  '/frames': () => `<title>frames</title><h1>Account</h1><iframe src="/page?id=feedback" title="feedback" style="width:300px;height:120px"></iframe><iframe src="/picker" title="picture" style="width:400px;height:200px"></iframe>`,
+  '/picker': () => `<title>picker</title><h2>Change your picture</h2><button id="pick" onclick="document.getElementById('f').click()">Upload from Device</button><input type="file" id="f" hidden onchange="document.title = 'got ' + this.files[0].name">`,
+  // A chat row whose words sit in neighbouring elements, with no space between them in the markup.
+  '/cells': () => `<title>cells</title><div role="grid"><div role="row"><div role="gridcell" tabindex="0" id="c1" onclick="document.title = 'opened'"><span>Ada Lovelace</span><span>10:32</span><span>See you then</span></div></div></div>`,
+  // A page whose own security policy forbids script to read blob: links (as Gemini's does).
+  '/csp': () => `<title>csp</title><h1>Strict page</h1>`,
   '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);
@@ -80,6 +93,15 @@ export function startSite() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const u = new URL(req.url, 'http://x');
+      // /drop is a 600 kB file whose connection dies after 200 kB; asked again with Range, the rest arrives.
+      if (u.pathname === '/drop') {
+        const from = Number(/bytes=(\d+)-/.exec(req.headers.range || '')?.[1] || 0);
+        if (from && u.searchParams.has('norange')) { res.writeHead(200, { 'content-type': 'audio/mpeg' }); return res.end('whole file again'); }
+        if (from) { res.writeHead(206, { 'content-type': 'audio/mpeg', 'content-range': `bytes ${from}-599999/600000` }); return res.end(Buffer.alloc(600000 - from, 2)); }
+        res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': 600000 }); res.write(Buffer.alloc(200000, 1));
+        return void setTimeout(() => res.socket.destroy(), 300);
+      }
+      if (u.pathname === '/csp') { res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "connect-src 'self'" }); return res.end('<!doctype html>' + PAGES['/csp']()); }
       // /echo reflects the request headers so tests can confirm a per-lease header arrived.
       if (u.pathname === '/echo') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(req.headers)); }
       // /cors is a cross-origin API that, like many, refuses every CORS preflight; simple requests are answered.

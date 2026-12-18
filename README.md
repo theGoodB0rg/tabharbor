@@ -90,6 +90,16 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 
 Targets are a snapshot ref (`e12`) or a selector: CSS, or the forms agents bring from other tools, `text=Save`, `button:has-text("Save")` and `form >> nth=1`. Common parameter names from other tools are accepted for the real ones (`selector` for `target`, `expression` for `js`, `timeout` for `timeoutMs`, and so on), so a habit costs no round trip.
 
+A chain steps into a frame of the same site: `iframe[title=picture] >> input[type=file]` works in `click`, `fill`, `upload`, `wait` and `snapshot within`. A selector that only matches inside a frame fails with the chain that reaches it.
+
+`upload` takes a file input, or the button a page shows in its place: the button is clicked with Chrome told to hand over the file chooser instead of showing it, so the page's own handler receives the files.
+
+A `click` whose only effect is a request (a Save that changes no markup) reports the request (`POST /chapter/save 200`), also on pages that poll by themselves. A plain `url` condition in `wait` and `handoff` is matched against the address before its `?`, so a sign-in page carrying the destination in `continue=` does not count as arrival.
+
+Plain `http://` pages: Chrome asks for the https address first and shows a warning when that fails. The isolated browser has this off, so they load there; in the user's Chrome the error says what happened instead of naming an extension.
+
+Time the PC spends asleep is not counted as a lease's idle time. A download whose connection drops is continued from the byte it stopped at.
+
 Cross-origin iframes (payment forms, embedded logins) are read in snapshots and driven through their own session; a ref inside one activates by script, since mouse coordinates don't cross the process boundary.
 
 ### Handing a step to the user

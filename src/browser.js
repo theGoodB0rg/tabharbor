@@ -115,7 +115,10 @@ export class Browser {
     fs.rmSync(path.join(dir, 'DevToolsActivePort'), { force: true });
     const args = [`--user-data-dir=${dir}`, `--remote-debugging-port=${cfg.port || 0}`, '--no-first-run', '--no-default-browser-check'];
     if (cfg.profileDirectory) args.push(`--profile-directory=${cfg.profileDirectory}`);
-    if (this.isolated) args.push('--disable-extensions', '--disable-sync', '--no-default-browser-check', '--disable-features=Translate');
+    // HttpsFirstBalancedModeAutoEnable: Chrome now tries https first for every http:// address and, when that fails,
+    // shows a "not secure" warning in place of the page (reported as net::ERR_BLOCKED_BY_CLIENT). The isolated browser
+    // holds no logins, so there plain http pages simply load. The user's own Chrome is left as they set it.
+    if (this.isolated) args.push('--disable-extensions', '--disable-sync', '--no-default-browser-check', '--disable-features=Translate,HttpsFirstBalancedModeAutoEnable');
     // When the isolated session routes through a capture proxy (e.g. Caido), its MITM CA is not in Chrome's store;
     // this throwaway browser accepts it rather than failing every HTTPS page. Never used for the user's real Chrome.
     if (this.isolated && (this.proxyMode || this.globalCfg.isolated?.proxy)) args.push('--ignore-certificate-errors');
@@ -185,7 +188,7 @@ export class Browser {
    *  certain: the profile new tabs land in is asked of Chrome, and if exactly one context and exactly one open
    *  profile (Local State's last_active_profiles) are still unaccounted for, they are the same. Otherwise "?". */
   async profileNamer(cdp, contexts) {
-    let state = {}; try { state = JSON.parse(fs.readFileSync(path.join(this.cfg.userDataDir, 'Local State'), 'utf8')).profile; } catch {}
+    let state = {}; try { state = JSON.parse(fs.readFileSync(path.join(this.cfg.userDataDir, 'Local State'), 'utf8')).profile || {}; } catch {}   // a new profile has none yet
     const names = Object.fromEntries(Object.entries(state.info_cache || {}).map(([folder, v]) => [folder, v.name || folder]));
     if (Object.keys(names).length < 2) return () => '';          // one profile: nothing to tell apart
     const map = this.contextMap(cdp), unique = [...new Set(contexts)];

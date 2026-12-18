@@ -13,7 +13,9 @@ export function outputPath(p, what = 'path') {
   return out;
 }
 
-const SCHEMES = new Set(['http:', 'https:', 'file:', 'data:', 'about:']);   // not chrome://, devtools://, javascript:, extensions
+// Not chrome://, devtools://, javascript:, extensions. chrome-error: is where a failed load leaves a tab: nothing can be
+// opened there, but a task must be able to look at it (screenshot, network) and hand it to the user.
+const SCHEMES = new Set(['http:', 'https:', 'file:', 'data:', 'about:', 'chrome-error:']);
 const SECRET_HEADERS = /^(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token)$/i;
 
 export function normalizeUrl(url) { return /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : 'https://' + url; }

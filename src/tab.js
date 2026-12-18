@@ -19,8 +19,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** A wait condition in words ("selector #x", "text \"Saved\"", "url /done"), or null if none was given. */
 /** A url condition: with * it is a pattern for the whole address (* and ** both match any run of characters; ? is
  *  literal, as in a query string), else any part of the address. */
-export const urlMatches = (href, pattern) => !pattern.includes('*') ? href.includes(pattern)
+/*  A plain part is looked for in the address up to its "?" only: a sign-in page carries the address it will return
+ *  to in its query string (continue=…, redirect_uri=…), and matching that ended handoffs before the user had acted.
+ *  A part that itself has ?, =, & or # is meant for the query string, and is looked for in the whole address. */
+const inQuery = (pattern) => /[?#=&]/.test(pattern);
+export const urlMatches = (href, pattern) => !pattern.includes('*') ? (inQuery(pattern) ? href : href.split(/[?#]/)[0]).includes(pattern)
   : new RegExp(`^${pattern.split(/\*+/).map((p) => p.replace(/[.+?^${}()|[\]\\/]/g, '\\$&')).join('.*')}$`).test(href);
+/** For a url condition that was not met: the one reason an agent would not guess. */
+const urlHint = (href, pattern) => (pattern.includes('*') ? ' (a pattern with * must match the whole address)'
+  : !inQuery(pattern) && href.includes(pattern) ? ` (it has ${JSON.stringify(pattern)} only after the "?", as the place to return to; a url without ?, = or & is matched against the address before the "?")` : '');
 const urlVerb = (pattern, gone) => (pattern.includes('*') ? (gone ? 'no longer matches' : 'matches') : (gone ? 'no longer contains' : 'contains'));
 export const condition = ({ selector, text, url }) => (selector ? `selector ${selector}` : text ? `text ${JSON.stringify(text)}` : url ? `url ${JSON.stringify(url)}` : null);
 // In the page: does this field hold a secret (a password, a one-time code, a card number…)? Decides whether what is
@@ -52,7 +59,7 @@ const IN_PAGE = String.raw`
   function brief(el) { return '<' + el.localName + (el.id ? '#' + el.id : '') + (el.classList.length ? '.' + [...el.classList].slice(0, 3).join('.') : '') + '>'; }
   // What actually receives a click at the element's centre, if it is not the element itself.
   function coveredBy(el) {
-    if (window !== window.top) return null;
+    if (window !== window.top || el.ownerDocument !== document) return null;   // inside a frame: its own document decides
     const r = el.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     if (!hit) return 'nothing (outside the viewport)';
@@ -61,7 +68,9 @@ const IN_PAGE = String.raw`
     return brief(hit);
   }
   function shown(el) { return el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0; }
-  // Selectors as agents write them: CSS, plus text=Save, button:has-text("Save") and "form >> nth=1" chains.
+  // Selectors as agents write them: CSS, plus text=Save, button:has-text("Save") and "form >> nth=1" chains. A chain
+  // steps into a frame: in "iframe[title=Pay] >> #card" the part after >> is looked for inside that frame's page.
+  const isFrame = (el) => /^i?frame$/.test(el.localName || '');
   function findAll(sel, root) {
     root = root || document;
     if (!/>>|^text=|:has-text\(/.test(sel)) return [...root.querySelectorAll(sel)];
@@ -70,18 +79,41 @@ const IN_PAGE = String.raw`
       const nth = /^nth=(-?\d+)$/.exec(part);
       if (nth) { const el = scope.at(Number(nth[1])); scope = el ? [el] : []; continue; }
       const t = /^text=(.*)$/s.exec(part), h = /^(.*?):has-text\((.*)\)$/s.exec(part);
-      scope = [...new Set(scope.flatMap((r) => (t ? byText(r, '*', t[1], true) : h ? byText(r, h[1] || '*', h[2], false) : [...r.querySelectorAll(part)])))];
+      scope = [...new Set(scope.flatMap((r) => { r = isFrame(r) && r.contentDocument || r; return t ? byText(r, '*', t[1], true) : h ? byText(r, h[1] || '*', h[2], false) : [...r.querySelectorAll(part)]; }))];
     }
     return scope.filter((el) => el.nodeType === 1);
   }
+  // The shortest selector that names this one frame among its page's frames.
+  function frameSel(f) {
+    const attr = (n) => f.getAttribute(n) && 'iframe[' + n + '=' + JSON.stringify(f.getAttribute(n)) + ']';
+    let part = ''; try { const u = new URL(f.src); part = u.pathname.split('/').filter(Boolean).pop() || u.hostname; } catch {}
+    for (const s of [f.id && '#' + CSS.escape(f.id), attr('name'), attr('title'), part && 'iframe[src*=' + JSON.stringify(part) + ']']) {
+      try { if (s && f.ownerDocument.querySelectorAll(s).length === 1) return s; } catch {}
+    }
+    return 'iframe >> nth=' + [...f.ownerDocument.querySelectorAll('iframe, frame')].indexOf(f);
+  }
+  // Where a selector that matches nothing in the page does match: inside which of its frames, and how often.
+  function inFrames(sel, doc, prefix, out) {
+    for (const f of doc.querySelectorAll('iframe, frame')) {
+      if (!f.contentDocument) continue;
+      const here = prefix + frameSel(f);
+      let n = 0; try { n = findAll(sel, f.contentDocument).length; } catch {}
+      if (n) out.push({ frame: here, n });
+      inFrames(sel, f.contentDocument, here + ' >> ', out);
+    }
+    return out;
+  }
   // Elements containing the text (case-insensitive; a quoted text= is an exact match), innermost and visible first:
   // the button, not the form around it. textContent is used to find them because innerText would lay out every node.
+  // textContent runs neighbouring elements together ("Ada10:32Hello") where a snapshot shows them apart
+  // ("Ada 10:32 Hello"), so text is compared with its spaces taken out; a label read out for the element counts too.
   function byText(root, css, raw, exactIfQuoted) {
     const q = /^\s*(["'])(.*)\1\s*$/s.exec(raw);
-    const want = (q ? q[2] : raw).replace(/\s+/g, ' ').trim().toLowerCase();
-    const norm = (el) => (el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const tight = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const want = tight(q ? q[2] : raw);
+    const has = (s) => (q && exactIfQuoted ? tight(s) === want : tight(s).includes(want));
     const hits = [...root.querySelectorAll(css)].filter((el) => !/^(script|style|noscript|template|head|title)$/.test(el.localName)
-      && (q && exactIfQuoted ? norm(el) === want : norm(el).includes(want)));
+      && (has(el.textContent || el.value) || has(el.getAttribute('aria-label'))));
     const inner = css === '*' ? hits.filter((el) => !hits.some((o) => o !== el && el.contains(o))) : hits;
     return inner.sort((a, b) => shown(b) - shown(a));
   }
@@ -209,12 +241,27 @@ export class Tab {
       const shown = viewable(caught.mime, caught.file);
       return shown ? `${head} ${await showSaved(this, caught.file, shown, before)}` : `${head} Read it from there. The tab is still on ${before}.`;
     }
-    if (r.errorText === 'net::ERR_BLOCKED_BY_CLIENT') { ready.cancel(); throw new Err('navigation_blocked', `${url} was blocked inside the browser before it loaded (net::ERR_BLOCKED_BY_CLIENT). ${this.#who('blocking')} The tab is still on ${before}.`); }
+    if (r.errorText === 'net::ERR_BLOCKED_BY_CLIENT') {
+      ready.cancel();
+      throw this.#httpsFirst(mark) || new Err('navigation_blocked', `${url} was blocked inside the browser before it loaded (net::ERR_BLOCKED_BY_CLIENT). ${this.#who('blocking')} The tab is still on ${before}.`);
+    }
     if (r.errorText && r.errorText !== 'net::ERR_ABORTED') { ready.cancel(); throw new Err('navigation_failed', `${url}: ${r.errorText}`); }
     // Aborted: the response never became a page. Chrome turned it into a download, or something outside the page
     // (a download manager's extension, an ad blocker) took it. No load event will come, so this is not waited out.
     if (r.errorText) { ready.cancel(); await this.#notShown(url, before, mark); }
-    return this.#settle(ready);
+    const shown = await this.#settle(ready);
+    // The address loaded and then sent the tab on to one that did not (a redirect): Chrome's error page is not a result.
+    if (this.url.startsWith('chrome-error:')) {
+      const f = this.dev.documentFailure(mark);
+      throw this.#httpsFirst(mark) || new Err('navigation_failed', `${url} did not load${f ? `: ${f.url === url ? '' : `it led to ${f.url}, which failed with `}${f.error}` : ''}. The tab shows Chrome's error page.`);
+    }
+    return shown;
+  }
+  /** The error for a load that Chrome's "https first" stopped, or null if that is not what happened. */
+  #httpsFirst(mark) {
+    const h = this.dev.httpsFirst(mark);
+    return h && new Err('navigation_blocked', `${h.http} was not loaded: this Chrome asks for the https address first (its "Always use secure connections" setting), ${h.https} does not work, and Chrome put its "connection is not secure" warning in the page's place. No extension did this. `
+      + `Plain http pages load in the isolated browser: acquire with browser "isolated" and open it there. In this Chrome it loads only after the user opens it themselves and presses "Continue to site". The tab is on Chrome's warning page.`);
   }
   /** Explain a navigation that ended without a page, from what the tab saw: a download, or a stopped response. */
   async #notShown(url, before, mark) {
@@ -316,11 +363,12 @@ export class Tab {
       if (/^e\d+$/.test(within)) region = (await this.#resolve(within)).objectId;
       else {
         const r = await this.#send('Runtime.evaluate', { expression: `(() => { ${IN_PAGE}\n const all = findAll(${JSON.stringify(within)});
-          return all.find((el) => shown(el) && (el.innerText || '').trim()) || all.find(shown) || all[0] || null; })()` });
+          const txt = (el) => ((isFrame(el) ? el.contentDocument?.body?.innerText : el.innerText) || '').trim();
+          return all.find((el) => shown(el) && txt(el)) || all.find(shown) || all[0] || null; })()` });
         if (r.exceptionDetails) throw new Err('bad_selector', `Invalid selector: ${within}`);
         if (!r.result.objectId) throw new Err('not_found', `No element matches ${within}`);
         region = r.result.objectId;
-        meta = await this.#inPage(region, 'const all = findAll(args[0]); return { n: all.length, at: all.indexOf(this) + 1, sel: cssPath(this) };', [within]);
+        meta = await this.#inPage(region, 'const all = findAll(args[0]); return { n: all.length, at: all.indexOf(this) + 1, sel: cssPath(this), frames: all.length > 1 && all.every(isFrame) ? all.slice(0, 8).map(frameSel) : null };', [within]);
       }
       rootBackendId = (await this.#send('DOM.describeNode', { objectId: region })).node.backendNodeId;
     }
@@ -338,6 +386,8 @@ export class Tab {
       let nodes;
       try { ({ nodes } = await this.#send('Accessibility.getFullAXTree', { frameId: ft.frame.id })); }
       catch { lines.push(`${'  '.repeat(depth)}- iframe ${ft.frame.url} (not readable from this tab)`); return; }
+      // A region named with a frame chain ("iframe[title=Pay] >> form") lies in a frame's own page: look for it there.
+      if (scoped && within && !nodes.some((n) => n.backendDOMNodeId === rootBackendId)) { for (const child of ft.childFrames || []) await walkFrames(child, depth, true); return; }
       if (depth) lines.push(`${'  '.repeat(depth - 1)}- iframe ${ft.frame.url}:`);
       this.#renderAx(nodes, depth, interactive, lines, this.sessionId, scoped ? rootBackendId : null);
       for (const child of ft.childFrames || []) if (!scoped || !within || await inRegion(child.frame.id)) await walkFrames(child, depth + 1, false);
@@ -378,7 +428,8 @@ export class Tab {
     let scope = '';
     if (within) {
       scope = `(within ${within})\n`;
-      if (meta?.n > 1) scope += `${meta.n} elements match; this is match ${meta.at}${meta.at > 1 ? ', the first that is visible and has text' : ''} (${meta.sel}).\n`;
+      if (meta?.frames) scope += `${meta.n} frames match; this is match ${meta.at} (${meta.frames[meta.at - 1] ?? meta.sel}). To read another, name it: ${meta.frames.filter((f, i) => i !== meta.at - 1).join(', ')}.\n`;
+      else if (meta?.n > 1) scope += `${meta.n} elements match; this is match ${meta.at}${meta.at > 1 ? ', the first that is visible and has text' : ''} (${meta.sel}).\n`;
     }
     const empty = changes ? '(no changes)' : within ? `(this region is empty: nothing readable inside ${within})` : '(empty page)';
     return `${this.title}\n${this.url}\n${scope}${note}${body || empty}`;
@@ -501,7 +552,12 @@ export class Tab {
     }
     const r = await this.#send('Runtime.evaluate', { expression: `(() => { ${IN_PAGE}\n return pick(${JSON.stringify(target)}); })()` });
     if (r.exceptionDetails) throw new Err('bad_selector', `Invalid selector: ${target}. Use a snapshot ref, CSS, text=…, tag:has-text("…") or "… >> nth=N".`);
-    if (!r.result.objectId) throw new Err('not_found', `No element matches ${target}`);
+    if (!r.result.objectId) {
+      // Selectors look in the page itself. If the element is in one of its frames, the selector that reaches it is given.
+      const where = await this.evaluate(`(() => { ${IN_PAGE}\n return inFrames(${JSON.stringify(target)}, document, '', []).slice(0, 3); })()`).catch(() => []);
+      throw new Err('not_found', `No element matches ${target}` + (where.length ? ` in the page itself. It is inside a frame: use ${where.map((w) => JSON.stringify(`${w.frame} >> ${target}`)).join(' or ')}.`
+        : this.#oopif.size ? ' in the page itself. Elements in its frames from other sites are reached by snapshot ref only.' : ''));
+    }
     return { objectId: r.result.objectId, session: this.sessionId };
   }
 
@@ -569,7 +625,10 @@ export class Tab {
     const skip = await this.#inPage(objectId, `if (this.closest('input, select, textarea, label, option, [contenteditable]')) return true;
       window['${K}']?.o.disconnect();
       const w = window['${K}'] = { n: 0, url: location.href, o: new MutationObserver((l) => { w.n += l.length; }) };
-      w.o.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      const all = { subtree: true, childList: true, attributes: true, characterData: true };
+      w.o.observe(document, all);
+      // A dialog is often a frame of the same site: what changes inside one counts too.
+      for (const f of document.querySelectorAll('iframe, frame')) try { if (f.contentDocument) w.o.observe(f.contentDocument, all); } catch {}
       return false;`).catch(() => true);
     if (skip !== false) return null;
     const started = Date.now(), req0 = this.dev.mark().req;
@@ -589,10 +648,17 @@ export class Tab {
     return {
       stop,
       // The background rate needs a long enough look to be seen at all; most of it overlaps finding the element.
-      mark: async () => { await sleep(BASELINE_MS - (Date.now() - started)); const s = await read(); base = { n: s?.n ?? 0, req: this.dev.requestsSince({ req: req0 }), at: Date.now() }; },
+      mark: async () => { await sleep(BASELINE_MS - (Date.now() - started)); const s = await read(); base = { n: s?.n ?? 0, req: this.dev.requestsSince({ req: req0 }), seq: this.dev.mark().req, at: Date.now() }; },
       verdict: async (msg, target) => {
         try {
-          base ??= { n: 0, req: 0, at: started };
+          base ??= { n: 0, req: 0, seq: req0, at: started };
+          // Calls the action set off: named when they are all there is to see (a Save that changes no markup).
+          const calls = () => this.dev.callsSince({ req: base.seq }).filter((c) => c.fresh);
+          const withCalls = async () => {
+            for (const end = Date.now() + 1500; calls().some((c) => !c.answered) && Date.now() < end;) await sleep(100);
+            const list = calls();
+            return `${msg}\nThe page did not change; the click made it send: ${list.slice(0, 3).map((c) => c.text).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more (see network)` : ''}`;
+          };
           const preMs = base.at - started;
           for (const end = Date.now() + 1000; ;) {
             if (this.gone || this.dialog || opened) return msg;
@@ -601,8 +667,11 @@ export class Tab {
             if (!s || s.moved) return msg;
             // A page that polls sends requests whether clicked or not, so requests count only on a page that was quiet.
             const quiet = !base.n && !base.req;
-            if (above(base.n, preMs, s.n - base.n, postMs) || (quiet && this.dev.requestsSince({ req: req0 }) > base.req)) return msg;
-            if (Date.now() > end) return `${msg}\nNo effect within 1 s: the page did not change, navigate, open a window or send a request${base.n || base.req ? ' beyond what it keeps doing by itself' : ''}. If it was still loading, wait for it and click again; otherwise click with via:"keyboard" or via:"js", click a more specific element inside it (snapshot within it, or a text= selector), or inspect ${target} to see what handles it.`;
+            if (above(base.n, preMs, s.n - base.n, postMs)) return msg;
+            // On a page that polls, only a call it had not been making (or one that changes something) is the click's.
+            if (calls().length) return withCalls();
+            if (quiet && this.dev.requestsSince({ req: req0 }) > base.req) return msg;
+            if (Date.now() > end) return `${msg}\nNo effect within 1 s: the page did not change, navigate, open a window or send a request${base.n || base.req ? ' beyond what it keeps doing by itself' : ''}. An effect that takes longer (a dialog that opens after seconds) is not seen by this check, so read snapshot changes:true before clicking again. If that shows nothing new: click with via:"keyboard" or via:"js", click a more specific element inside it (snapshot within it, or a text= selector), or inspect ${target} to see what handles it.`;
             await sleep(100);
           }
         } finally { stop(); }
@@ -800,8 +869,36 @@ export class Tab {
 
   async upload(target, files) {
     const { objectId, session } = await this.#resolve(target);
-    await this.#send('DOM.setFileInputFiles', { objectId, files }, undefined, session);
-    return `attached ${files.length} file(s) to ${target}`;
+    if (await this.#inPage(objectId, 'return this.localName === "input" && this.type === "file";', [], session)) {
+      await this.#send('DOM.setFileInputFiles', { objectId, files }, undefined, session);
+      return `attached ${files.length} file(s) to ${target}`;
+    }
+    // Not a file input: the button a page shows in its place. Many pages only take a file through the chooser their
+    // own button opens (YouTube Studio's thumbnail), so the button is clicked with Chrome told to hand the chooser
+    // over instead of showing it, and the files are given to the input the page opened it for.
+    const sessions = new Set([this.sessionId, ...this.#oopif.values()]);
+    let got; const opened = new Promise((resolve) => { got = resolve; });
+    const onChooser = (p, sid) => { if (sessions.has(sid)) got({ ...p, session: sid }); };
+    this.#cdp.on('Page.fileChooserOpened', onChooser);
+    const timer = setTimeout(() => got(null), 3000);
+    try {
+      for (const s of sessions) await this.#send('Page.setInterceptFileChooserDialog', { enabled: true }, undefined, s).catch(() => {});
+      if (session === this.sessionId) {
+        const { x, y } = await this.#point(objectId, true);
+        await this.#mouse('mouseMoved', x, y);
+        await this.#mouse('mousePressed', x, y, { button: 'left', clickCount: 1 });
+        await this.#mouse('mouseReleased', x, y, { button: 'left', clickCount: 1 });
+      } else { this.acted = true; await this.#inPage(objectId, 'this.click();', [], session); }
+      const c = await opened;
+      if (!c) throw new Err('no_file_chooser', `${target} is not a file input, and clicking it opened no file chooser within 3 s. It was clicked once; nothing was attached. Target the file input itself, or the button that opens the chooser (take a snapshot to see what the click showed).`);
+      if (c.backendNodeId == null) throw new Err('no_file_chooser', `${target} opened a file picker that belongs to no file input (the page asked for it in script), which cannot be given files. Nothing was attached.`);
+      if (c.mode === 'selectSingle' && files.length > 1) throw new Err('bad_args', `The file chooser ${target} opened takes one file; ${files.length} were given. Nothing was attached.`);
+      await this.#send('DOM.setFileInputFiles', { files, backendNodeId: c.backendNodeId }, undefined, c.session);
+      return `attached ${files.length} file(s) through the file chooser that ${target} opened`;
+    } finally {
+      clearTimeout(timer); this.#cdp.off('Page.fileChooserOpened', onChooser);
+      if (!this.gone) for (const s of sessions) await this.#send('Page.setInterceptFileChooserDialog', { enabled: false }, undefined, s).catch(() => {});
+    }
   }
 
   async wait({ ms, text, selector, url, gone, timeoutMs = 15000 } = {}) {
@@ -811,7 +908,7 @@ export class Tab {
     for (const deadline = Date.now() + timeoutMs; ;) {
       if (await this.met(cond)) return url ? `url ${urlVerb(url, gone)} ${JSON.stringify(url)}: ${this.url}` : `${condition(cond)} ${gone ? 'is gone' : 'is present'}`;
       if (Date.now() > deadline) {
-        if (url) throw new Err('timeout', `Waited ${timeoutMs}ms until the address ${urlVerb(url, gone)} ${JSON.stringify(url)}; it is ${this.url}${url.includes('*') ? ' (a pattern with * must match the whole address)' : ''}`);
+        if (url) throw new Err('timeout', `Waited ${timeoutMs}ms until the address ${urlVerb(url, gone)} ${JSON.stringify(url)}; it is ${this.url}${gone ? '' : urlHint(this.url, url)}`);
         throw new Err('timeout', `Waited ${timeoutMs}ms for ${condition(cond)} to ${gone ? 'go away' : 'appear'}; it did not.${await this.#waitDiagnosis(selector, text)}`);
       }
       await sleep(url ? 200 : 150);
@@ -837,6 +934,7 @@ export class Tab {
       const sel = ${JSON.stringify(selector || null)}, text = ${JSON.stringify(text || null)};
       if (sel) {
         r.matches = count(sel);
+        r.inFrames = r.matches ? [] : inFrames(sel, document, '', []).slice(0, 2).map((w) => w.frame + ' >> ' + sel);
         // Each simple piece of the selector's last step, on its own: shows which part no longer exists.
         const last = sel.trim().split(/\\s+|>|\\+|~/).filter(Boolean).pop() || '';
         r.parts = (last.match(/[#.]?[A-Za-z_][\\w-]*|\\[[^\\]]+\\]/g) || []).filter((p) => p !== sel).map((p) => [p, count(p)]);
@@ -858,7 +956,8 @@ export class Tab {
       out.push(`${selector} matches ${d.matches === -1 ? 'nothing (invalid selector)' : `${d.matches} element(s) now`}`);
       if (d.parts?.length) out.push(`its parts on their own: ${d.parts.map(([p, n]) => `${p} ${n}`).join(', ')}`);
       if (d.custom?.length) out.push(`most common custom elements: ${d.custom.map(([t, n]) => `${t} ${n}`).join(', ')}`);
-      if (d.iframes) out.push('wait only looks in the main document, not inside iframes');
+      if (d.inFrames?.length) out.push(`it IS inside a frame, where a plain selector does not look: wait for selector ${d.inFrames.map((s) => JSON.stringify(s)).join(' or ')}`);
+      else if (d.iframes) out.push('it is not inside any frame of this site on the page either');
     }
     if (text) out.push(d.ignoringCase ? `the text IS on the page with different capitalisation (wait is case-sensitive)` : `page text is ${d.bodyChars} chars and does not contain it, in any case`);
     return '\n' + out.map((l) => '  ' + l).join('\n');

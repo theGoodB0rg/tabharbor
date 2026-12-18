@@ -29,7 +29,7 @@ export class Broker {
   #tokens = new Map();         // connId -> the client's token: how a client is recognised again after a handover
   #handover = null;            // leases and tabs a predecessor handed over, until restore() takes them back
   #track = new Map();          // browser name -> TabTrack: what happened to its tabs since we connected
-  #timer;
+  #timer; #reaped = Date.now();
 
   constructor(cfg, log = () => {}) {
     this.cfg = withDefaults(cfg); this.log = log;
@@ -102,14 +102,16 @@ export class Broker {
       for (const name of keep) this.tab(lease, name);
     }
     this.leases.delete(leaseId);       // first, so nothing new can start on it
-    this.#ended.set(leaseId, { task: lease.task, reason, at: Date.now() });
+    this.#ended.set(leaseId, { task: lease.task, reason, at: Date.now(), connId: lease.connId });
     if (this.#ended.size > 200) this.#ended.delete(this.#ended.keys().next().value);
     const browser = this.#browserOf(lease);
     const cdp = browser?.cdp;
     if (lease.browser !== 'isolated') keep = [...keep, ...[...lease.tabs].filter(([n, t]) => t.handoff && !keep.includes(n)).map(([n]) => n)];
-    const moved = [];
+    const moved = [], left = [];
+    let closed = 0;
     for (const [name, tab] of lease.tabs) {
       await endHandoff(tab);
+      if (keep.includes(name)) {} else if (tab.borrowed) left.push(`${name} (${tab.targetId.slice(0, 6).toLowerCase()})`); else closed++;
       if (tab.borrowed && tab.takenUrl && tab.url !== tab.takenUrl && !tab.gone) moved.push(`${name} was on ${tab.takenUrl} when you took it and is left on ${tab.url}`);
       // A kept tab is let go like a taken-over one: detached and left open, never closed or journaled for cleanup.
       if (keep.includes(name)) tab.borrowed = true;
@@ -123,7 +125,7 @@ export class Broker {
     this.log(`release ${leaseId} task="${lease.task}" (${reason})`);
     this.audit.write({ event: 'lease ended', reason, task: lease.task, lease: lease.id.slice(0, 4), browser: lease.browser });
     await this.#maybeStopIsolated();
-    return { kept: keep, moved };
+    return { kept: keep, moved, left, closed };
   }
 
   /** A client process went away: everything it was holding is reclaimed. */
@@ -157,7 +159,12 @@ export class Broker {
     // "No lease passed" is not "no lease exists". A CLI acquire is detached (each command is a new process), so an
     // agent that forgot --lease must be told its lease is still alive, or it acquires again and leaks one per retry.
     const loose = [...this.leases.values()].filter((l) => l.connId === null);
-    if (!loose.length) throw new Err('no_lease', 'No lease was passed and none is active. Call acquire first.');
+    if (!loose.length) {
+      // The lease this client held, if it ended without the client asking: said, so its end is not a mystery.
+      const e = connId === null ? null : [...this.#ended.values()].findLast((x) => x.connId === connId && x.reason !== 'released');
+      throw new Err('no_lease', e ? `No lease is active: yours for task "${e.task}" ended at ${new Date(e.at).toTimeString().slice(0, 8)} (${e.reason}), and the tabs it opened are closed. Call acquire again.`
+        : 'No lease was passed and none is active. Call acquire first.');
+    }
     throw new Err('no_lease', `No lease was passed with this call. ${loose.length} lease(s) are active but not tied to this connection `
       + `(a CLI acquire is never remembered between commands): ${loose.map((l) => `"${l.task}" (${l.id.slice(0, 4)}…)`).join(', ')}. `
       + 'If one is yours, pass its full id with --lease <id> or set TABHARBOR_LEASE. Do not acquire again.');
@@ -509,6 +516,12 @@ export class Broker {
   // ---- cleanup that does not depend on agents behaving ------------------------------------------------------
   #reap() {
     const now = Date.now();
+    // The reaper runs every 5 s. A much longer gap means this process did not run at all (the PC slept, or was
+    // frozen): no agent could have called in that time, so it is not counted as idleness. Without this, waking the
+    // PC ended every lease that had been in use when it went to sleep.
+    const asleep = now - this.#reaped - 5000;
+    this.#reaped = now;
+    if (asleep > 30000) for (const l of this.leases.values()) { l.used += asleep; if (l.awaitingUntil) l.awaitingUntil += asleep; }
     if (this.#stuck.size && !this.#retrying) { this.#retrying = true; this.#retryStuck().finally(() => { this.#retrying = false; }); }
     for (const l of [...this.leases.values()]) {
       // Waiting for the user is not idleness, up to handoffMaxMinutes: past that the agent is presumed gone.

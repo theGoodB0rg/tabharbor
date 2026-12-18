@@ -24,7 +24,8 @@ export class DevTools {
     t.on('Log.entryAdded', ({ entry }) => say(entry.level, entry.text, entry.url));
 
     t.on('Network.requestWillBeSent', (p) => {
-      const r = { id: `r${++this.#seq}`, cdpId: p.requestId, method: p.request.method, url: p.request.url, type: p.type || 'other', requestHeaders: p.request.headers, postData: p.request.postData };
+      const r = { id: `r${++this.#seq}`, cdpId: p.requestId, method: p.request.method, url: p.request.url, type: p.type || 'other', requestHeaders: p.request.headers, postData: p.request.postData,
+        main: p.frameId === t.targetId && p.requestId === p.loaderId };   // the tab's own document, not an iframe's
       this.#requests.push(r); this.#byId.set(p.requestId, r);
       if (this.#requests.length > MAX_REQUESTS) this.#byId.delete(this.#requests.shift().cdpId);
     });
@@ -39,6 +40,36 @@ export class DevTools {
   mark() { return { req: this.#seq, dl: this.#downloads.at(-1) }; }
   /** How many requests this tab has started since `mark`. */
   requestsSince(m) { return this.#seq - m.req; }
+  /** The calls a page made itself since `mark` (fetch, XHR, form posts, anything that is not a GET), newest last, as
+   *  "POST /path 200": what a click set off on a page whose markup did not change. */
+  callsSince(m) {
+    const key = (x) => `${x.method} ${x.url.split(/[?#]/)[0]}`;
+    const call = (x) => /^https?:/.test(x.url) && (/^(xhr|fetch)$/i.test(x.type) || x.method !== 'GET');
+    // "fresh": it changes something (not a GET), or the page had not made that call before. What a page keeps asking
+    // by itself (polling) is the same call again and again; what a click sets off is one of these.
+    const old = new Set(this.#requests.filter((x) => Number(x.id.slice(1)) <= m.req).map(key));
+    return this.#requests.filter((x) => Number(x.id.slice(1)) > m.req && call(x)).map((x) => {
+      let p = x.url; try { const u = new URL(x.url); p = (u.host === this.#host() ? '' : u.host) + u.pathname; } catch {}
+      return { fresh: x.method !== 'GET' || !old.has(key(x)), answered: !!x.failed || x.status != null, text: `${x.method} ${clip(p, 80)} ${x.failed ? `failed (${x.failed})` : x.status ?? '(no answer yet)'}` };
+    });
+  }
+  #host() { try { return new URL(this.#tab.url).host; } catch { return ''; } }
+  /** Why the tab's own document did not arrive, if its latest load since `mark` failed: { url, error }. A load that was
+   *  cancelled (replaced by another navigation, or taken as a file) is not a failure. */
+  documentFailure(m = { req: 0 }) {
+    const d = this.#requests.findLast((x) => Number(x.id.slice(1)) > m.req && x.type === 'Document' && x.main);
+    return d?.failed && d.failed !== 'canceled' && d.failed !== 'net::ERR_ABORTED' ? { url: d.url, error: d.failed } : null;
+  }
+  /** Chrome's "https first" at work since `mark`: the tab asked for an http:// address, Chrome asked for its https://
+   *  twin instead, that failed, and Chrome put its "not secure" warning in the page's place (which it reports as
+   *  net::ERR_BLOCKED_BY_CLIENT, the same code as an ad blocker). Returns { http, https } or null. */
+  httpsFirst(m) {
+    const since = this.#requests.filter((x) => Number(x.id.slice(1)) > m.req && x.type === 'Document' && x.main);
+    const d = since.at(-1);
+    if (!d?.url.startsWith('https://') || d.failed !== 'net::ERR_BLOCKED_BY_CLIENT') return null;
+    const http = 'http://' + d.url.slice(8);
+    return since.some((x) => x.url === http) ? { http, https: d.url } : null;
+  }
   /** The latest response to `url` since `mark` (matched without its fragment), or null. */
   responseFor(url, m) {
     const base = url.split('#')[0];
@@ -50,7 +81,10 @@ export class DevTools {
     const i = this.#downloads.lastIndexOf(m.dl);
     if (this.#downloads[i + 1]) return this.#downloads[i + 1];
     const since = this.#requests.filter((x) => Number(x.id.slice(1)) > m.req);
-    const r = since.find((x) => Object.entries(x.responseHeaders || {}).some(([k, v]) => k.toLowerCase() === 'content-disposition' && /attachment/i.test(v)));
+    // Only a navigation can become a download. Calls a page makes itself (fetch, XHR) often carry the same header
+    // without being one: every Google API answer does, and taking one for the file made a Gemini download "fail"
+    // with the API's 400 while Chrome had saved the image.
+    const r = since.find((x) => x.type === 'Document' && Object.entries(x.responseHeaders || {}).some(([k, v]) => k.toLowerCase() === 'content-disposition' && /attachment/i.test(v)));
     if (r) return { url: r.url };
     // A file that arrived and was then cancelled, with no download announced: something outside the page (a download
     // manager's extension) took it. The page cannot do that to its own navigation.
