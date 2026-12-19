@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Deals · Pipewave CRM</title>
+<style>
+  * { box-sizing:border-box; } body { margin:0; font:14px/1.45 "Segoe UI", system-ui, sans-serif; color:#14212b; background:#eef3f2; }
+  header { height:58px; background:#fff; border-bottom:1px solid #dde6e4; display:flex; align-items:center; padding:0 24px; gap:28px; }
+  .brand { font-weight:800; font-size:18px; color:#0b7a6b; letter-spacing:-.02em; } header a { color:#5d6e6b; } header a.on { color:#14212b; font-weight:600; }
+  main { padding:22px 26px; } h1 { margin:0 0 16px; font-size:22px; }
+  .board { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; }
+  .col { background:#e2ebe9; border-radius:12px; padding:10px; min-height:520px; }
+  .col h3 { margin:4px 6px 10px; font-size:12px; text-transform:uppercase; letter-spacing:.07em; color:#4b5d59; display:flex; justify-content:space-between; }
+  .deal { background:#fff; border-radius:10px; padding:12px; margin-bottom:10px; box-shadow:0 1px 2px rgba(0,0,0,.06); }
+  .deal b { display:block; } .deal small { color:#6c7c79; } .amt { float:right; font-weight:700; color:#0b7a6b; }
+  .deal.sel { outline:2px solid #0fa58f; }
+  .panel { position:fixed; right:26px; top:80px; width:340px; background:#fff; border-radius:14px; box-shadow:0 12px 40px rgba(0,30,25,.18); padding:18px; }
+  .panel h2 { margin:0 0 4px; font-size:17px; } .panel p { margin:0 0 12px; color:#6c7c79; }
+  label { display:block; font-size:12px; font-weight:600; color:#4b5d59; margin:10px 0 4px; }
+  select, textarea { width:100%; font:inherit; padding:8px 10px; border:1px solid #cfdbd8; border-radius:8px; }
+  textarea { height:84px; resize:none; }
+  button { margin-top:12px; width:100%; border:0; background:#0b7a6b; color:#fff; padding:10px; border-radius:9px; font:inherit; font-weight:700; }
+  #saved { color:#0b7a6b; font-weight:600; margin-top:10px; min-height:20px; }
+</style></head><body>
+<header><span class="brand">pipewave</span><a>Dashboard</a><a class="on">Deals</a><a>Contacts</a><a>Inbox</a><a>Forecast</a></header>
+<main><h1>Q1 pipeline</h1>
+<div class="board">
+  <div class="col"><h3>Lead <span>4</span></h3><div class="deal"><span class="amt">$8k</span><b>Fernway Hotels</b><small>Inbound · 2d</small></div><div class="deal"><span class="amt">$14k</span><b>Juniper Clinics</b><small>Webinar · 5d</small></div><div class="deal"><span class="amt">$5k</span><b>Talon Bikes</b><small>Referral · 1w</small></div></div>
+  <div class="col"><h3>Qualified <span>3</span></h3><div class="deal sel" id="deal-kestrel"><span class="amt">$42k</span><b>Kestrel Aerospace</b><small>Demo booked · Jan 8</small></div><div class="deal"><span class="amt">$19k</span><b>Lumen Schools</b><small>Call · 3d</small></div></div>
+  <div class="col"><h3>Proposal <span>2</span></h3><div class="deal"><span class="amt">$66k</span><b>Harbor Freight Lines</b><small>Sent · Dec 14</small></div><div class="deal"><span class="amt">$23k</span><b>Quill Legal</b><small>Draft</small></div></div>
+  <div class="col"><h3>Won <span>5</span></h3><div class="deal"><span class="amt">$31k</span><b>Sable Coffee</b><small>Closed · Dec 10</small></div><div class="deal"><span class="amt">$12k</span><b>Vega Dental</b><small>Closed · Dec 3</small></div></div>
+</div></main>
+<form class="panel" onsubmit="event.preventDefault(); document.getElementById('saved').textContent = '✓ Saved · stage ' + document.getElementById('stage').value">
+  <h2>Kestrel Aerospace</h2><p>$42,000 · Owner: Dana R.</p>
+  <label for="stage">Stage</label><select id="stage"><option>Lead</option><option selected>Qualified</option><option>Proposal</option><option>Won</option></select>
+  <label for="note">Next step</label><textarea id="note" placeholder="Add a note…"></textarea>
+  <button id="save">Save deal</button><div id="saved" role="status"></div>
+</form>
+</body></html>

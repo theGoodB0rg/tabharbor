@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Tabharbor — trailer</title>
+<style>
+  :root { --amber:#ffbe55; --violet:#a08bff; --cyan:#3ad8ff; --coral:#ff6f91; --lime:#b8f15a; --ink:#e9edf7; --dim:#8a93ab; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { width:1920px; height:1080px; overflow:hidden; background:#000; }
+  body { font-family:"Segoe UI", system-ui, sans-serif; color:var(--ink); -webkit-font-smoothing:antialiased; }
+  #frame { position:absolute; inset:0; overflow:hidden; background:#03050a; }
+  canvas.full { position:absolute; left:0; top:0; width:1920px; height:1080px; }
+  .layer { position:absolute; inset:0; pointer-events:none; }
+  .display { font-family:Bahnschrift, "Segoe UI", sans-serif; }
+  .mono { font-family:"Cascadia Code", "Cascadia Mono", Consolas, monospace; }
+
+  /* kinetic text */
+  .kt { position:absolute; white-space:nowrap; }
+  .kt .ch { display:inline-block; will-change:transform, opacity, filter; }
+
+  /* world (camera) */
+  #world { position:absolute; left:0; top:0; width:1920px; height:1080px; transform-origin:960px 540px; transform-style:preserve-3d; }
+  #persp { position:absolute; inset:0; perspective:2200px; perspective-origin:960px 480px; }
+  .col { position:absolute; width:560px; transform-style:preserve-3d; }
+  .browser { position:absolute; left:0; top:0; width:560px; border-radius:12px; overflow:hidden; background:#1b1f2b;
+    box-shadow:0 30px 80px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08); }
+  .tabs { height:34px; background:#0f121a; display:flex; align-items:flex-end; padding:0 8px; gap:4px; }
+  .tab { height:28px; flex:0 1 170px; border-radius:8px 8px 0 0; background:#191d28; color:#8a93ab; font-size:11.5px; display:flex; align-items:center; gap:6px; padding:0 9px; white-space:nowrap; overflow:hidden; position:relative; }
+  .tab .dot { width:7px; height:7px; border-radius:50%; flex:none; }
+  .tab.on { background:#232838; color:#e9edf7; }
+  .tab .bar { position:absolute; left:0; right:0; top:0; height:2px; }
+  .url { height:30px; background:#232838; display:flex; align-items:center; padding:0 10px; gap:8px; border-bottom:1px solid rgba(255,255,255,.06); }
+  .url .box { flex:1; height:21px; border-radius:11px; background:#151925; color:#b9c0d4; font-size:11.5px; display:flex; align-items:center; padding:0 10px; }
+  .url .box b { color:#e9edf7; font-weight:600; }
+  .content { position:relative; width:560px; height:317px; background:#fff; overflow:hidden; }
+  .content img { position:absolute; left:0; top:0; width:560px; height:317px; }
+  .term { position:absolute; left:0; width:560px; border-radius:12px; background:rgba(9,12,20,.92); overflow:hidden;
+    box-shadow:0 30px 80px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.07); backdrop-filter:blur(6px); }
+  .term .hd { height:38px; display:flex; align-items:center; gap:10px; padding:0 14px; font-size:14px; border-bottom:1px solid rgba(255,255,255,.06); }
+  .term .hd .who { font-weight:700; } .term .hd .task { color:var(--dim); font-family:"Cascadia Code", Consolas, monospace; font-size:13px; }
+  .term .hd .state { margin-left:auto; font-size:11px; letter-spacing:.12em; font-weight:700; padding:3px 8px; border-radius:99px; }
+  .term .bd { height:322px; padding:12px 16px; display:flex; flex-direction:column; justify-content:flex-end; overflow:hidden;
+    font-family:"Cascadia Code", Consolas, monospace; font-size:14.5px; line-height:21px; white-space:pre-wrap; word-break:break-word; }
+  .term .ln { color:#c6cde0; } .term .cmd { color:#fff; } .term .cmd .p { font-weight:700; } .term .out { color:#8f98b2; } .term .err { color:#ff6b6b; } .term .ok { color:#62e39b; }
+  .cur { display:inline-block; width:9px; height:17px; vertical-align:-3px; }
+  .tether { position:absolute; width:2px; left:279px; border-radius:2px; }
+  .badge { position:absolute; left:50%; transform:translateX(-50%); padding:5px 12px; border-radius:99px; font-size:12px; font-weight:700; letter-spacing:.08em; white-space:nowrap; background:#0b0e16; }
+
+  /* captions */
+  .cap { position:absolute; left:96px; top:66px; }
+  .cap .kick { font-family:Bahnschrift, sans-serif; font-size:17px; letter-spacing:.34em; color:var(--amber); font-variation-settings:"wght" 600; }
+  .cap .title { font-family:Bahnschrift, sans-serif; font-size:54px; font-variation-settings:"wght" 600, "wdth" 85; margin-top:6px; color:#fff; }
+
+  .bars { position:absolute; left:0; width:1920px; background:#000; z-index:50; }
+  #vignette { background:radial-gradient(ellipse at 50% 46%, transparent 52%, rgba(0,0,0,.62) 100%); }
+  #grain { mix-blend-mode:overlay; opacity:.2; }
+  #flash { background:#fff; opacity:0; }
+
+  .chip { position:absolute; padding:10px 16px; border-radius:10px; font-size:19px; font-weight:600; white-space:nowrap; background:rgba(40,8,14,.9); border:1px solid rgba(255,90,110,.6); color:#ffd3da; box-shadow:0 10px 40px rgba(255,40,80,.25); }
+  .cursor { position:absolute; left:0; top:0; }
+  .cursor .pill { position:absolute; left:22px; top:22px; padding:4px 10px; border-radius:7px; font-size:15px; font-weight:700; color:#0a0c12; white-space:nowrap; }
+
+  .tile { position:absolute; width:460px; height:220px; border-radius:18px; background:linear-gradient(160deg, rgba(255,255,255,.07), rgba(255,255,255,.02)); border:1px solid rgba(255,255,255,.1); padding:30px 34px; overflow:hidden; }
+  .tile .big { font-family:Bahnschrift, sans-serif; font-size:104px; line-height:1; color:var(--amber); font-variation-settings:"wght" 700, "wdth" 80; text-shadow:0 0 40px rgba(255,190,85,.35); }
+  .tile .lbl { font-size:24px; color:#d9dfee; margin-top:14px; }
+
+  .toast { position:absolute; left:1478px; top:858px; width:400px; border-radius:10px; background:#202430; border:1px solid rgba(255,255,255,.1); box-shadow:0 20px 60px rgba(0,0,0,.6); padding:14px 16px; }
+  .toast .app { font-size:13px; color:#aab2c8; display:flex; gap:8px; align-items:center; }
+  .toast .t { font-size:16px; font-weight:700; margin-top:8px; } .toast .b { font-size:14px; color:#c9d0e2; margin-top:4px; }
+</style></head>
+<body><div id="frame">
+  <canvas id="bg" class="full" width="1920" height="1080"></canvas>
+  <div id="persp"><div id="world"><canvas id="wfx" class="full" width="1920" height="1080"></canvas></div></div>
+  <div id="screen" class="layer"></div>
+  <div id="vignette" class="layer"></div>
+  <canvas id="grain" class="full" width="1920" height="1080"></canvas>
+  <div id="flash" class="layer"></div>
+  <div id="barTop" class="bars" style="top:0"></div><div id="barBot" class="bars" style="bottom:0"></div>
+</div>
+<script src="film.js"></script>
+</body></html>

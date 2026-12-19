@@ -2,3 +2,5 @@ node_modules/
 *.log
 *.png
 bench/results/*.json
+promo/out/
+!promo/capture/*.png

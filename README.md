@@ -1,3 +1,12 @@
+<p align="center"><img src="docs/media/tabharbor-banner.jpg" width="100%" alt="Tabharbor: one logged-in Chrome, many AI agents, no collisions"></p>
+
+<p align="center">
+  <a href="docs/media/tabharbor-trailer.mp4"><img src="docs/media/tabharbor-teaser.gif" width="100%" alt="Three AI agents working in one browser at once, each in its own lease; one is refused when it reaches for a tab another task holds"></a><br>
+  <b>▶&nbsp; The 64-second trailer, with sound</b>
+</p>
+
+https://github.com/user-attachments/assets/fdfb607f-6e2b-46a9-ac80-5855687087ac
+
 # Tabharbor
 
 One logged-in Chrome, many AI agents, no collisions.
@@ -7,6 +16,21 @@ Tabharbor lets any number of coding agents (Claude Code, Codex, Gemini CLI, Open
 - **Shared mode (default):** your existing Chrome, cookies and logins. No per-agent profiles.
 - **Isolated mode:** a clean, logged-out throwaway browser session for anonymous or test work.
 - **Zero dependencies.** Plain Node 22+, no build step, no extension, no account, no cloud.
+
+## See it work
+
+Everything below is a real session: three agents (three separate MCP servers) driving one Chrome at once, recorded by [`promo/capture.mjs`](promo/capture.mjs). The terminal lines are the tools' actual output.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/media/still-leases.jpg" alt="Three agents, three leases, three tabs in one browser, all working at the same time"><br><b>Leases.</b> Every task gets a lease, and a lease owns only the tabs it opened. Claude Code reconciles invoices, Codex updates a CRM and Gemini CLI searches flights, in parallel, in the same signed-in browser.</td>
+<td width="50%"><img src="docs/media/still-ownership.jpg" alt="Codex tries to take over the tab Claude Code is using and is refused with tab_held"><br><b>Ownership.</b> Codex reaches for the invoices tab. The daemon refuses with <code>tab_held</code> and names the task holding it. Taking it needs an explicit <code>steal:true</code>.</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/media/still-handoff.jpg" alt="Gemini CLI hands a captcha to the user with a note in the page and a desktop notification"><br><b>Hand-off.</b> A captcha is a step only a person should do. <code>handoff</code> brings the tab forward with a note and a desktop notification, waits, and gives the tab back when it is done.</td>
+<td width="50%"><img src="docs/media/still-cleanup.jpg" alt="The Gemini CLI process is killed and its tab closes by itself while the others keep working"><br><b>Cleanup.</b> Kill an agent mid-task and its lease is reclaimed at once: its tabs close, nothing is left behind, and the other agents carry on.</td>
+</tr>
+</table>
 
 > "Tabharbor" is a working name. It appears in `package.json`, `src/config.js` (`NAME`) and the `bin/` file name.
 
@@ -357,7 +381,12 @@ src/pipe.js        the single-listener local pipe of the daemon and the keeper
 src/client.js      daemon connection with auto-start; repeats a call answered "retry" across a handover
 src/mcp.js         stdio MCP server
 test/              ownership, concurrency, crash and lifecycle tests
+promo/             the trailer, rendered from code (see below)
 ```
+
+### How the trailer is made
+
+The trailer and every image above are rendered from code in [`promo/`](promo/), with no video editor and no stock media. `capture.mjs` records a real three-agent session against a throwaway headless Chrome (fictional apps in `promo/fixtures/`). `film/` is one HTML page whose `render(t)` draws frame *t* exactly. `render.mjs` steps it frame by frame in headless Chrome and pipes the frames to ffmpeg, so the film comes out at a locked 60 fps. `soundtrack.py` synthesises the score and sound design from the film's own cue list (every keystroke, impact and notification), so picture and sound stay in sync. `node promo/build.mjs` rebuilds it all into `promo/out/` (gitignored).
 
 ## Third-party code and licensing
 

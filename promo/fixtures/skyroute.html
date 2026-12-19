@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Skyroute · Find flights</title>
+<style>
+  * { box-sizing:border-box; } body { margin:0; font:14px/1.45 "Segoe UI", system-ui, sans-serif; color:#1b1f2a; background:#f3f5f9; }
+  .hero { background:linear-gradient(120deg,#ff7a45,#ff4d6d 60%,#c2369b); color:#fff; padding:28px 40px 70px; }
+  .brand { font-weight:800; font-size:20px; letter-spacing:-.02em; } .hero h1 { font-size:30px; margin:26px 0 0; }
+  .search { margin:-46px 40px 0; background:#fff; border-radius:16px; box-shadow:0 14px 40px rgba(60,20,40,.15); padding:18px; display:flex; gap:12px; align-items:flex-end; }
+  .search div { flex:1; } label { display:block; font-size:12px; font-weight:600; color:#6a7184; margin-bottom:4px; }
+  input { width:100%; font:inherit; font-size:16px; padding:10px 12px; border:1px solid #d9dde7; border-radius:10px; }
+  button { border:0; background:#ff4d6d; color:#fff; padding:12px 26px; border-radius:10px; font:inherit; font-size:16px; font-weight:700; }
+  #results { margin:22px 40px; } .r { background:#fff; border-radius:12px; padding:16px 20px; margin-bottom:10px; display:flex; align-items:center; gap:24px; box-shadow:0 1px 2px rgba(0,0,0,.05); }
+  .r .t { font-size:18px; font-weight:700; } .r .d { color:#6a7184; flex:1; } .r .p { font-size:20px; font-weight:800; color:#c2369b; }
+  .best { border:2px solid #ff4d6d; } .tag { background:#ffe3ea; color:#d12b52; font-size:11px; font-weight:700; padding:2px 8px; border-radius:99px; }
+  #captcha { display:none; position:fixed; inset:0; background:rgba(20,22,30,.55); align-items:center; justify-content:center; }
+  #captcha.on { display:flex; } .box { background:#fff; border-radius:14px; padding:24px 28px; width:380px; }
+  .box h2 { margin:0 0 6px; font-size:18px; } .box p { color:#6a7184; margin:0 0 16px; }
+  .check { display:flex; align-items:center; gap:12px; border:1px solid #d9dde7; border-radius:10px; padding:14px; font-size:15px; }
+  .check input { width:22px; height:22px; }
+</style></head><body>
+<div class="hero"><div class="brand">✈ skyroute</div><h1>Where to next?</h1></div>
+<form class="search" onsubmit="event.preventDefault(); search()">
+  <div><label for="from">From</label><input id="from" placeholder="City or airport"></div>
+  <div><label for="to">To</label><input id="to" placeholder="City or airport"></div>
+  <div><label for="when">Depart</label><input id="when" value="Jan 14, 2027"></div>
+  <button id="go">Search</button>
+</form>
+<div id="results"></div>
+<div id="captcha"><div class="box"><h2>Quick check</h2><p>Confirm you're a person to see live fares.</p><label class="check"><input type="checkbox" id="human" onchange="verified()"> I'm not a robot</label></div></div>
+<script>
+  let ok = false;
+  function search() { if (!ok) { document.getElementById('captcha').classList.add('on'); return; } show(); }
+  function verified() { ok = true; document.getElementById('captcha').classList.remove('on'); const v = document.createElement('i'); v.id = 'verified'; document.body.append(v); show(); }
+  function show() {
+    const f = document.getElementById('from').value || 'LIS', t = document.getElementById('to').value || 'NRT';
+    const rows = [['07:40 → 06:15+1', 'Lisbon → Tokyo · 1 stop · 17h 35m', '$742', true], ['10:05 → 09:50+1', '1 stop via Istanbul · 18h 45m', '$781'], ['13:20 → 15:05+1', '2 stops · 20h 45m', '$655'], ['21:55 → 21:30+1', '1 stop via Doha · 18h 35m', '$812']];
+    document.getElementById('results').innerHTML = `<p><b>4 flights</b> · ${f} → ${t}</p>` + rows.map((r) => `<div class="r ${r[3] ? 'best' : ''}"><div class="t">${r[0]}</div><div class="d">${r[1]} ${r[3] ? '<span class="tag">BEST</span>' : ''}</div><div class="p">${r[2]}</div></div>`).join('');
+  }
+</script></body></html>

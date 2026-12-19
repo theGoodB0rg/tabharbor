@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Invoices · Ledgerly</title>
+<style>
+  :root { --ink:#0f1222; --mut:#6b7190; --line:#e8eaf3; --acc:#5b5bf7; --bg:#f6f7fb; }
+  * { box-sizing:border-box; } body { margin:0; font:14px/1.45 "Segoe UI", system-ui, sans-serif; color:var(--ink); background:var(--bg); display:flex; min-height:100vh; }
+  aside { width:220px; background:#0f1222; color:#c9cce0; padding:22px 16px; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; color:#fff; font-size:17px; margin-bottom:28px; }
+  .brand i { width:28px; height:28px; border-radius:8px; background:linear-gradient(135deg,#7c7cff,#3b3bd6); display:block; }
+  aside a { display:block; padding:9px 12px; border-radius:8px; color:inherit; text-decoration:none; margin:2px 0; }
+  aside a.on { background:#1f2340; color:#fff; }
+  main { flex:1; padding:26px 34px; }
+  h1 { margin:0 0 4px; font-size:24px; } .sub { color:var(--mut); margin-bottom:22px; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:22px; }
+  .kpi { background:#fff; border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .kpi b { display:block; font-size:22px; margin-top:4px; } .kpi span { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+  table { width:100%; border-collapse:collapse; } th, td { text-align:left; padding:12px 16px; border-bottom:1px solid var(--line); }
+  th { font-size:12px; color:var(--mut); text-transform:uppercase; letter-spacing:.06em; background:#fafbfe; }
+  .pill { padding:3px 9px; border-radius:99px; font-size:12px; font-weight:600; }
+  .overdue { background:#ffe8e8; color:#c22; } .paid { background:#e3f8ec; color:#178a4a; } .pending { background:#fff4dc; color:#a66b00; }
+  button { border:0; background:var(--acc); color:#fff; padding:7px 12px; border-radius:8px; font:inherit; font-weight:600; cursor:pointer; }
+  button[disabled] { background:#d9dbe8; color:#7a7f98; cursor:default; }
+  #toast { position:fixed; right:24px; bottom:24px; background:#0f1222; color:#fff; padding:12px 16px; border-radius:10px; opacity:0; transition:opacity .2s; }
+  #toast.on { opacity:1; }
+</style></head><body>
+<aside><div class="brand"><i></i>Ledgerly</div><a>Overview</a><a class="on">Invoices</a><a>Customers</a><a>Payouts</a><a>Reports</a><a>Settings</a></aside>
+<main>
+  <h1>Invoices</h1><div class="sub">December 2026 · Northwind Trading Co.</div>
+  <div class="kpis">
+    <div class="kpi"><span>Outstanding</span><b id="out">$18,420.00</b></div>
+    <div class="kpi"><span>Overdue</span><b id="od">3 invoices</b></div>
+    <div class="kpi"><span>Paid this month</span><b id="paidm">$42,180.00</b></div>
+    <div class="kpi"><span>Avg. days to pay</span><b>11.4</b></div>
+  </div>
+  <div class="card"><table id="inv"><thead><tr><th>Invoice</th><th>Customer</th><th>Due</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody></tbody></table></div>
+</main>
+<div id="toast" role="status"></div>
+<script>
+  const rows = [
+    ['INV-2041','Halcyon Foods','Dec 02',4200,'overdue'], ['INV-2042','Brightline Studio','Dec 05',2650,'overdue'],
+    ['INV-2043','Orbit Logistics','Dec 09',6120,'pending'], ['INV-2044','Meridian Health','Dec 11',3800,'paid'],
+    ['INV-2045','Copperleaf Ltd','Dec 12',1650,'overdue'], ['INV-2046','Atlas & Pine','Dec 18',3800,'pending'],
+    ['INV-2047','Northstar Labs','Dec 20',5400,'paid'],
+  ];
+  const $ = (s) => document.querySelector(s), fmt = (n) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2 });
+  function draw() {
+    $('#inv tbody').innerHTML = rows.map((r, i) => `<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td><td>${fmt(r[3])}</td>
+      <td><span class="pill ${r[4]}">${r[4]}</span></td><td>${r[4] === 'paid' ? '<button disabled>Paid</button>' : `<button data-i="${i}">Mark paid</button>`}</td></tr>`).join('');
+    const open = rows.filter((r) => r[4] !== 'paid');
+    $('#out').textContent = fmt(open.reduce((a, r) => a + r[3], 0));
+    { const n = rows.filter((r) => r[4] === 'overdue').length; $('#od').textContent = n + (n === 1 ? ' invoice' : ' invoices'); }
+  }
+  document.addEventListener('click', (e) => { const i = e.target.dataset?.i; if (i == null) return;
+    rows[i][4] = 'paid'; draw(); const t = $('#toast'); t.textContent = rows[i][0] + ' marked as paid'; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 1500); });
+  draw();
+</script></body></html>
