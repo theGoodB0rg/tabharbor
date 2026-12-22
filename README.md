@@ -114,17 +114,23 @@ How it works, because Chrome does not make this easy: a tab opened through the d
 
 Targets are a snapshot ref (`e12`) or a selector: CSS, or the forms agents bring from other tools, `text=Save`, `button:has-text("Save")` and `form >> nth=1`. Common parameter names from other tools are accepted for the real ones (`selector` for `target`, `expression` for `js`, `timeout` for `timeoutMs`, and so on), so a habit costs no round trip.
 
-A chain steps into a frame of the same site: `iframe[title=picture] >> input[type=file]` works in `click`, `fill`, `upload`, `wait` and `snapshot within`. A selector that only matches inside a frame fails with the chain that reaches it.
+Frames are part of the page, wherever they are from and however deep they are nested. A ref from the snapshot, or a chain (`iframe[title=picture] >> input[type=file]`), reaches into them in every tool, with real mouse and keyboard input. A selector that only matches inside a frame fails with the chain that reaches it. `wait` and `handoff` look for their text in frames too.
+
+A target on a page that has just loaded and is still fetching its parts is given up to 3 s to appear. On a page that has settled it is `not_found` at once.
+
+Checkboxes and switches that a site hides from assistive technology, and form controls without a name, are in the snapshot too, told apart by the text next to them: `switch [ref=e27] beside "Disclose post content"`.
 
 `upload` takes a file input, or the button a page shows in its place: the button is clicked with Chrome told to hand over the file chooser instead of showing it, so the page's own handler receives the files.
 
-A `click` whose only effect is a request (a Save that changes no markup) reports the request (`POST /chapter/save 200`), also on pages that poll by themselves. A plain `url` condition in `wait` and `handoff` is matched against the address before its `?`, so a sign-in page carrying the destination in `continue=` does not count as arrival.
+An action reports what the page did, not that input was sent: `It is now checked`, `It is still unchecked: the page opened a dialog first`, `On the page now: alert "Please specify at least one recipient"`, the requests it made (`POST /chapter/save 200`), a move to another page, or that nothing happened. What the page does by itself all the time (polling, clocks) is not taken for an effect. `fill` and `type` refuse a hidden, disabled or read-only field before a key is sent, and read the text back afterwards. `upload` says whether the page reacted to the file.
+
+A plain `url` condition in `wait` and `handoff` is matched against the address before its `?`, so a sign-in page carrying the destination in `continue=` does not count as arrival.
 
 Plain `http://` pages: Chrome asks for the https address first and shows a warning when that fails. The isolated browser has this off, so they load there; in the user's Chrome the error says what happened instead of naming an extension.
 
 Time the PC spends asleep is not counted as a lease's idle time. A download whose connection drops is continued from the byte it stopped at.
 
-Cross-origin iframes (payment forms, embedded logins) are read in snapshots and driven through their own session; a ref inside one activates by script, since mouse coordinates don't cross the process boundary.
+Every call on a tab has one time limit for all it does (`commandTimeoutSeconds` twice, plus `loadWaitSeconds`); `eval` takes `timeoutMs` for a script that needs longer. An agent that gives a call up (MCP `notifications/cancelled`) frees the tab at once, and a call that was still waiting for its turn never runs.
 
 ### Handing a step to the user
 
@@ -133,7 +139,7 @@ Some steps need the person: a captcha, a sign-in, an approval, details the agent
 - the tab comes to the front (its window is restored if minimized), its title starts with "⏳ Needs you:", and a note with the request and **Done** / **I can't do this** buttons sits on the page, on every page the tab loads meanwhile;
 - a Windows notification goes out (`notifyOnHandoff`), so the user notices from another window;
 - the call returns when the user presses a button, or when `text`, `selector` or `url` (as in `wait`) is reached. After `minutes` (default 4) it returns "still waiting", and the agent calls it again; nothing is a failure;
-- meanwhile the task may read the tab but not act on it (`with_user`), so it never fights the user for the page, and the lease is not reclaimed for idleness (up to `handoffMaxMinutes`). `cancel: true` takes the tab back; a task that ends leaves the tab open for the user.
+- meanwhile the task may read the tab but not act on it (`with_user`), so it never fights the user for the page (a call that was already queued behind the handoff is refused as well), and the lease is not reclaimed for idleness (up to `handoffMaxMinutes`). `cancel: true` takes the tab back; a task that ends leaves the tab open for the user.
 
 The note lives in an isolated world inside a closed shadow root and counts only real clicks, so the page cannot press Done itself. What the user types goes to the site, never to the agent or the log. The headless isolated browser refuses handoff, since nobody could see it.
 
@@ -191,12 +197,12 @@ Every call is recorded with its output size (tokens), latency and outcome, so th
 
 The daemon notices when its own code changes, the way a long-running service picks up a new release without anyone restarting it, and moves onto it at a moment when nobody loses anything:
 
-1. **It waits for the code to settle**: unchanged for 10 seconds, so an editor saving file after file is not caught halfway.
+1. **It waits for the code to settle**: its content differs from what is running (a newer date alone is not new code) and has not changed for 10 seconds, so an editor saving file after file is not caught halfway.
 2. **It waits for a quiet moment**: no call running that cannot simply be repeated (a waiting `watch` can), and no state that only this process holds: the isolated browser (it closes with the daemon), a recording, a tab handed to the user, or settings that live in a tab's session (`emulate`, `geolocation`, `timezone`, `offline`, `inject`; resetting them clears the hold). `tabharbor status` says what it is waiting for.
 3. **It checks that the new code loads** (`tabharbor daemon --selftest` in a separate process). If not, it keeps running and logs why; that version is not tried again.
 4. **It hands over**: new calls are answered `retry`, the leases and tabs are written down, the old daemon lets go of the browser without closing a single tab and starts its successor, which attaches to the same tabs under the same lease ids and tab names, with the same route rules, header, scope, notes and `watch` and overlay state.
 
-Agents do not notice beyond one note: their client repeats a call answered `retry` on the new daemon, and introduces itself with the same token, so an MCP agent gets its leases back on its new connection without passing a lease id (one that does not come back within a minute is released). The note "Tabharbor restarted to load new code" arrives with the next result; console and network logs start afresh. The connection to Chrome is not reopened: the keeper (`src/keeper.js`) holds it and passes it to the new daemon, so Chrome does not ask to Allow again. What the old daemon set up on it (tab sessions, target discovery) is undone as if its connection had closed. `tabharbor upgrade` does the same at once, without waiting for the code to change; `--force` does not wait for a quiet moment (isolated leases end, tab settings are reset and the task is told). An MCP helper that is older than the daemon passes tools it does not know to the daemon, so new tools work without restarting agents.
+Agents do not notice beyond one note. The daemon tells a client when it begins a call, so the client knows which calls can be repeated on the new daemon: those that had not begun. One that had begun when the connection broke is reported as `outcome_unknown`, never repeated. The client introduces itself with the same token, so an MCP agent gets its leases back on its new connection without passing a lease id, also when it is busy with something else at the time: its helper process reconnects by itself, and a lease is kept as long as that process is alive. The note "Tabharbor restarted to load new code" arrives with the next result; console and network logs start afresh. The connection to Chrome is not reopened: the keeper (`src/keeper.js`) holds it and passes it to the new daemon, so Chrome does not ask to Allow again. What the old daemon set up on it (tab sessions, target discovery) is undone as if its connection had closed. `tabharbor upgrade` does the same at once, without waiting for the code to change; `--force` does not wait for a quiet moment (isolated leases end, tab settings are reset and the task is told). An MCP helper that is older than the daemon passes tools it does not know to the daemon, so new tools work without restarting agents.
 
 ### Human commands
 
@@ -277,7 +283,9 @@ Lease limits: an agent may ask for a longer idle timeout on `acquire`, but never
 | Browser restarts are survived | When Chrome goes away, leases stay, their tabs are reported gone, and the next `tab_open` reconnects (or relaunches). |
 | Popups do not leak | A tab opened by a page joins the lease of the page that opened it and is closed with it. |
 
-`npm test` proves these against a real Chrome: 8 concurrent tasks with interleaved input, tabs closed from outside, agent processes killed, the daemon killed, six agents cold-starting at once, browser restarts, and a daemon upgrading itself under an MCP agent and a CLI agent mid-task. `TH_HEADED=1 npm test` runs the same suite with visible windows.
+`npm test` proves these against a real Chrome: 8 concurrent tasks with interleaved input, tabs closed from outside, agent processes killed, the daemon killed, six agents cold-starting at once, browser restarts, and a daemon upgrading itself under agents that never stop calling. The tests run on a private copy of the app, so they do not disturb a daemon that is running from the same checkout. `TH_HEADED=1 npm test` runs the same suite with visible windows.
+
+To try code from a worktree in the real browser, start a second daemon with its own home and the running daemon's Chrome connection, so that Chrome does not ask to Allow again: set `TABHARBOR_HOME` to an empty folder with a copy of `config.json`, and `TABHARBOR_KEEPER` to the running keeper's pipe (`\\.\pipe\tabharbor-<user>-keeper`).
 
 ## Security
 
@@ -285,7 +293,7 @@ Tabharbor drives a browser that is signed in to your accounts. The approach is t
 
 ### Audit log
 
-`~/.tabharbor/audit.log` gets one JSON line for every tool call by every agent, ordinary work included: time, task, tool, arguments, tab and URL, outcome (or error code), and duration. Lease start and end are recorded with the reason (released, expired, client disconnected, evicted). Refused calls are recorded too. What is typed is kept in full, except into a secret field (a password, one-time code, card number or security code, PIN, API key, judged from the field's type, name, label and autocomplete), which is stored as a length only. When a call never reached a field, a target that names a secret field (`input[type=password]`, `#otp`) counts as one. Credentials inside any argument (`Bearer` tokens, JWTs, quoted `password` / `secret` / `token` values in code, `token=` in URLs, private keys) are masked, and lease ids are never written. When the daemon starts it applies the current rules to what is already logged, so a secret an earlier version let through does not stay on disk. View it with `tabharbor log`, `tabharbor log -n 200` or `tabharbor log --task <name>`. The file rotates at 20 MB.
+`~/.tabharbor/audit.log` gets one JSON line for every tool call by every agent, ordinary work included: time, task, tool, arguments, tab and URL, outcome (or error code), duration, the time it waited for its turn, and any browser command that took over a second. Lease start and end are recorded with the reason (released, expired, client disconnected, evicted). Refused calls are recorded too. What is typed is kept in full, except into a secret field (a password, one-time code, card number or security code, PIN, API key, judged from the field's type, name, label and autocomplete), which is stored as a length only. When a call never reached a field, a target that names a secret field (`input[type=password]`, `#otp`) counts as one. Credentials inside any argument (`Bearer` tokens, JWTs, quoted `password` / `secret` / `token` values in code, `token=` in URLs, private keys) are masked, and lease ids are never written. When the daemon starts it applies the current rules to what is already logged, so a secret an earlier version let through does not stay on disk. View it with `tabharbor log`, `tabharbor log -n 200` or `tabharbor log --task <name>`. The file rotates at 20 MB.
 
 ### Controls
 
@@ -337,7 +345,6 @@ This pairs with Caido's own `--enforce-scope`: set the program's scope in Caido,
 
 ## Limits to know about
 
-- Nested cross-origin iframes (an OOPIF inside an OOPIF) are read one level deep.
 - A download started by clicking can also land in Chrome's own Downloads folder if it finishes before Tabharbor's own copy (the result then says where). `record` needs ffmpeg; without it the frames are kept and their folder is named. `route` mocks and blocks but does not rewrite a real response body mid-flight.
 - `audit` is a structural check, not a WCAG certification (no colour contrast).
 - `request` runs in the page, so cross-origin targets follow the browser's CORS rules.
@@ -358,7 +365,15 @@ This pairs with Caido's own `--enforce-scope`: set the program's scope in Caido,
 bin/tabharbor.js   CLI entry
 src/cdp.js         browser websocket + sessions (the only wire-protocol code)
 src/browser.js     find / launch / connect a Chrome; isolated browser
-src/tab.js         drive one tab, incl. cross-origin iframes (the automation backend)
+src/tab.js         one tab: its connection, its queue, its dialogs
+src/frames.js      the frames of a tab, from any site and at any depth
+src/elements.js    find a target; the one handle every tool acts through
+src/inpage.js      the functions that run in the page
+src/act.js         click, fill, type, press, upload: find, check, act, verify, report
+src/settle.js      when a page has loaded, gone quiet, or finished reacting to an action
+src/navigate.js    go to an address, back, forward, reload
+src/wait.js        wait for a text, selector or address
+src/read.js        snapshot, text, screenshot, inspect, audit
 src/devtools.js    console, network log and script injection for a tab
 src/extras.js      optional capabilities: emulate, pdf, cookies, request, route
 src/intercept.js   the one request interceptor per tab: the lease's route rules and header, files arriving
@@ -373,12 +388,14 @@ src/format.js      compact rendering of record lists (fewer tokens)
 src/broker.js      leases, ownership, take-over, scope, activity log, reaping, crash journal
 src/policy.js      the configurable limits: blocked/allowed sites, rate limit, headers, argument checks
 src/audit.js       append-only audit log of every call, with per-tool stats
-src/tools.js       the tool table (with packs) shared by MCP and CLI
+src/tools.js       the tool table shared by MCP and CLI: one row per tool, with everything that is particular to it
+src/dispatch.js    runs a call: lease, scope, queue, time limit, audit
+src/call.js        one call: its clock, whether it has acted, giving it up
 src/daemon.js      singleton process and pipe server; hands over to its successor when its code changes
 src/upgrade.js     notices new code, waits for it to settle, checks it loads
 src/keeper.js      holds each Chrome connection across daemon restarts, so Chrome asks to Allow once
 src/pipe.js        the single-listener local pipe of the daemon and the keeper
-src/client.js      daemon connection with auto-start; repeats a call answered "retry" across a handover
+src/client.js      daemon connection with auto-start; repeats a call that had not begun across a handover
 src/mcp.js         stdio MCP server
 test/              ownership, concurrency, crash and lifecycle tests
 promo/             the trailer, rendered from code (see below)

@@ -12,19 +12,9 @@ import { Cdp, openSocket } from './cdp.js';
 import { Err, toWire } from './errors.js';
 import { BIN, KEEPER_PIPE, LOG_FILE } from './config.js';
 import { listen } from './pipe.js';
+import { onLines, sleep } from './util.js';
 
 const GRACE_MS = 60000;   // how long a connection no daemon uses is kept for the next one
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** Split a stream into lines (CDP messages are JSON, which never holds a raw newline). */
-function lines(sock, onLine) {
-  let buf = '';
-  sock.setEncoding('utf8');
-  sock.on('data', (chunk) => {
-    buf += chunk;
-    for (let i; (i = buf.indexOf('\n')) >= 0;) { const line = buf.slice(0, i); buf = buf.slice(i + 1); onLine(line); }
-  });
-}
 
 // ---- the daemon's side ----------------------------------------------------------------------------------------
 
@@ -38,7 +28,7 @@ export async function connectViaKeeper(wsUrl, timeoutMs = 65000) {
   const reply = await new Promise((resolve, reject) => {
     let first = true;
     const timer = setTimeout(() => { sock.destroy(); reject(new Err('browser_unreachable', `The connection keeper did not open ${wsUrl} within ${timeoutMs / 1000}s.`)); }, timeoutMs);
-    lines(sock, (line) => {
+    onLines(sock, (line) => {
       if (!first) return ws.onmessage ? ws.onmessage({ data: line }) : queue.push(line);
       first = false; clearTimeout(timer);
       const r = JSON.parse(line);
@@ -135,7 +125,7 @@ export async function runKeeper() {
   server.on('connection', (sock) => {
     clients++;
     const client = { sock, conn: null, sessions: new Set(), gone: false, release: false, write: (s) => { if (!sock.destroyed) sock.write(s + '\n'); } };
-    lines(sock, async (line) => {
+    onLines(sock, async (line) => {
       if (client.conn) {
         if (line === '{"keeper":"release"}') { client.release = true; return; }
         if (!client.conn.ws) return;   // a daemon sends nothing before it is answered

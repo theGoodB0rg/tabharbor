@@ -6,26 +6,28 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { BIN, ROOT } from './config.js';
 
 const SETTLE_MS = 10000;   // the code must stay unchanged this long: an editor saving file after file is not a release
 
-/** A short hash of the code on disk: every file's name, size and modification time. */
+/** A short hash of the code on disk: what every file says, not when it was written, so touching a file, or checking out
+ *  the same code again, is no new version. The files are read only when a name, size or time has changed. */
+let last = { stamp: null, hash: null };
 export function fingerprint() {
-  const h = crypto.createHash('sha1');
-  for (const dir of ['src', 'bin']) {
-    for (const f of fs.readdirSync(path.join(ROOT, dir)).sort()) {
-      try { const st = fs.statSync(path.join(ROOT, dir, f)); if (st.isFile()) h.update(`${dir}/${f}:${st.size}:${st.mtimeMs}\n`); } catch {}
-    }
+  const files = ['src', 'bin'].flatMap((d) => fs.readdirSync(path.join(ROOT, d)).sort().map((f) => `${d}/${f}`)).concat('package.json');
+  const stamp = files.map((f) => { try { const st = fs.statSync(path.join(ROOT, f)); return `${f}:${st.size}:${st.mtimeMs}`; } catch { return f; } }).join('\n');
+  if (stamp !== last.stamp) {
+    const h = crypto.createHash('sha1');
+    for (const f of files) { try { h.update(`${f}\n`).update(fs.readFileSync(path.join(ROOT, f))); } catch {} }
+    last = { stamp, hash: h.digest('hex').slice(0, 10) };
   }
-  try { h.update(`package.json:${fs.statSync(path.join(ROOT, 'package.json')).mtimeMs}`); } catch {}
-  return h.digest('hex').slice(0, 10);
+  return last.hash;
 }
 
 export class Upgrader {
   running = fingerprint();     // the code this daemon loaded
-  #seen = this.running; #since = 0; #broken = null;
+  #seen = this.running; #since = 0; #broken = null; #good = null;
 
   /** True when the code on disk differs from the running code, has settled, and was not found broken. */
   due() {
@@ -35,11 +37,13 @@ export class Upgrader {
   }
 
   /** Does the code on disk load? Null if it does, else why not (and that version is not tried again). */
-  check() {
-    const r = spawnSync(process.execPath, [BIN, 'daemon', '--selftest'], { encoding: 'utf8', timeout: 30000, windowsHide: true });
-    if (r.status === 0) return null;
-    this.#broken = fingerprint();
-    return (r.stderr || r.error?.message || `exit code ${r.status}`).trim().split('\n').slice(-3).join(' ');
+  async check() {
+    const fp = fingerprint();
+    if (fp === this.#good) return null;
+    const why = await new Promise((resolve) => execFile(process.execPath, [BIN, 'daemon', '--selftest'], { encoding: 'utf8', timeout: 30000, windowsHide: true },
+      (e, out, err) => resolve(e ? (err || e.message).trim().split('\n').slice(-3).join(' ') : null)));
+    if (why) this.#broken = fp; else this.#good = fp;
+    return why;
   }
 
   status(waiting) {

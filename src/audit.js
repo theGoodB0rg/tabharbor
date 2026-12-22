@@ -9,7 +9,7 @@ const LEGACY_IMAGE_TOKENS = 1600;   // rows written before image tokens were est
 
 // What is typed is logged in full, so the work can be read back, except into a field that holds a secret: a password,
 // a one-time code, a card number or its security code, a PIN, an API key. A field is judged by its type, name, id,
-// label, placeholder and autocomplete in the page (tab.js), or, when the call never reached a field, by its target.
+// label, placeholder and autocomplete in the page (act.js), or, when the call never reached a field, by its target.
 export const SECRET_FIELD = /pass(word|wd|code|phrase)|pwd|secret|token|otp|one-?time|\bpin\b|cvv|cvc|\bcsc\b|security.?code|card.?num|cc-(number|csc|exp)|ssn|api.?key/i;
 // Credentials that turn up inside other arguments: eval code, request headers and bodies, URLs.
 const CREDENTIALS = [

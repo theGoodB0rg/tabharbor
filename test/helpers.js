@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'tabharbor-test-'));
 process.env.TABHARBOR_HOME = path.join(TMP, 'home');
@@ -85,6 +86,41 @@ const PAGES = {
   '/cells': () => `<title>cells</title><div role="grid"><div role="row"><div role="gridcell" tabindex="0" id="c1" onclick="document.title = 'opened'"><span>Ada Lovelace</span><span>10:32</span><span>See you then</span></div></div></div>`,
   // A page whose own security policy forbids script to read blob: links (as Gemini's does).
   '/csp': () => `<title>csp</title><h1>Strict page</h1>`,
+  // Controls and fields of every kind, some of which ignore what is done to them.
+  '/controls': () => `<title>controls</title><form action="/page?id=submitted"><input type="checkbox" id="native" aria-label="Native">
+    <input type="checkbox" id="stubborn" onclick="event.preventDefault()"><label id="stubbornlabel" for="stubborn">Your brand</label>
+    <label id="terms"><input type="checkbox" id="agree"> I agree to the <a href="#terms" id="link">terms</a></label>
+    <input type="radio" name="r" id="r1" checked><input type="radio" name="r" id="r2"><button>Go</button></form>
+    <div role="switch" id="switch" aria-checked="false" tabindex="0" onclick="setTimeout(() => this.setAttribute('aria-checked', 'true'), 300)">Notify me</div>
+    <textarea id="hidden" style="display:none"></textarea><div id="message" contenteditable="true" aria-label="Message">Dear Ada,</div>
+    <input id="off" disabled><input id="ro" readonly value="fixed"><input id="short" maxlength="4"><input type="date" id="date"><input id="exp" oninput="this.value = this.value.replace(/\\D/g, '').replace(/^(..)(?=.)/, '$1 / ')"><input type="password" id="pw" maxlength="3">
+    <label id="wrap">Name <input id="inside"></label><button id="toast" onclick="const d = document.createElement('div'); d.setAttribute('role', 'alert'); d.textContent = 'Draft saved'; document.body.append(d)">Save draft</button>
+    <button id="dead">Nothing</button><button id="styled" onclick="this.classList.toggle('active')">Look</button>
+    <script>document.getElementById('message').focus();</script>`,
+  // Controls as TikTok's upload page has them: a switch hidden from the accessibility tree, a checkbox whose words are not
+  // its label, a switch that asks first; and a button whose tooltip comes before what it does.
+  '/odd': () => `<!doctype html><title>odd</title><div id="app"><div><span>Disclose post content</span><div><label><input type="checkbox" role="switch" aria-hidden="true" id="disclose" onchange="document.getElementById('more').hidden = !this.checked"></label></div></div>
+    <div id="more" hidden><div><input type="checkbox" id="brand"></div><span>Your brand</span></div>
+    <p>Audience control <input type="checkbox" role="switch" aria-hidden="true" id="audience" onclick="event.preventDefault(); document.getElementById('app').setAttribute('aria-hidden', 'true'); const d = document.createElement('div'); d.setAttribute('role', 'dialog'); d.textContent = 'You turned on audience controls'; document.body.append(d)"></p>
+    <p>Behind a picture <input type="checkbox" aria-hidden="true" style="pointer-events:none;opacity:0"></p>
+    <button id="slow" onclick="fetch('/api', { method: 'POST', body: '1' }); setTimeout(() => { const t = document.createElement('div'); t.setAttribute('role', 'tooltip'); t.textContent = 'Delete'; document.body.append(t); }, 50); setTimeout(() => { document.getElementById('out').textContent = 'No matches'; }, 700)">Delete</button><p id="out"></p></div>
+    <iframe src="about:blank" style="width:0;height:0"></iframe>`,
+  // A page whose main part comes with a call of its own.
+  '/parts': () => `<!doctype html><title>parts</title><nav>Menu</nav><main></main><script>fetch('/later').then(() => { document.querySelector('main').innerHTML = '<button id="part">Part</button>'; })</script>`,
+  // An app that has loaded but not yet drawn anything; a form that asks before it is left.
+  '/app': () => `<!doctype html><title>app</title><div id="root"></div><script>setTimeout(() => { document.getElementById('root').innerHTML = '<h1>Inbox</h1><button>Compose</button>'; }, 1500)</script>`,
+  '/unsaved': () => `<title>unsaved</title><input id="i" aria-label="Draft"><script>onbeforeunload = (e) => { e.preventDefault(); return ''; }</script>`,
+  // A button whose file input ignores the file, and one that shows a preview of it.
+  '/files': () => `<title>files</title><button id="ignores" onclick="const i = document.createElement('input'); i.type = 'file'; i.click()">Document</button>
+    <button id="shows" onclick="const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => { const p = document.createElement('p'); p.textContent = 'Preview of ' + i.files[0].name; document.body.append(p); }; i.click()">Photo</button>
+    <form action="/posted" method="post" enctype="multipart/form-data"><input name="who" value="Ada"><input type="file" name="cv" id="cv"><button id="send">Send</button></form>`,
+  // Labels that script fills in a moment after the page has loaded.
+  '/late': () => `<!doctype html><html lang="en"><title>late</title><h1>Late</h1><button id="pick"></button><script>setTimeout(() => document.getElementById('pick').setAttribute('aria-label', 'Pick a date'), 400)</script>`,
+  // Frames in frames, each from wherever src says.
+  '/shell': (q) => `<title>shell</title><div style="height:${q.gap || 0}px">Above</div><iframe id="f" src="${q.src}" style="width:420px;height:260px;border:3px solid;padding:5px;${q.style || ''}"></iframe><div style="height:900px"></div>`,
+  '/leaf': () => `<title>leaf</title><div style="height:300px">Scroll down</div><input id="name" aria-label="Leaf name"><button id="b" onclick="document.getElementById('out').textContent = 'clicked, trusted ' + event.isTrusted">Leaf button</button><p id="out" role="status"></p>`,
+  // The main thread is busy most of the time, so every command is slow, though none is slow enough to fail alone.
+  '/hog': () => `<title>hog</title><h1>Hog</h1><button id="b">B</button><script>onmessage = () => { const t = Date.now(); while (Date.now() - t < 700); setTimeout(() => postMessage(1), 1); }; setTimeout(() => postMessage(1), 1200);</script>`,
   '/slowload': () => `<title>slow</title><h1>Usable at once</h1><img src="/hang">`,
 };
 const JSON_PATHS = new Set(['/api', '/records', '/echo']);
@@ -113,6 +149,8 @@ export function startSite() {
       // /file is an attachment that reports which cookies reached it; /hop redirects to wherever ?to= says.
       if (u.pathname === '/file') { res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="report.txt"' }); return res.end(`file body; cookie=${req.headers.cookie || ''}`); }
       if (u.pathname === '/hang') return;   // never answered
+      if (u.pathname === '/later') { setTimeout(() => res.end('ok'), 1200); return; }
+      if (u.pathname === '/posted') { req.resume(); req.on('end', () => setTimeout(() => { res.writeHead(302, { location: '/page?id=thanks' }); res.end(); }, 1500)); return; }   // a form that thanks
       if (u.pathname === '/getdoc') { res.writeHead(200, { 'content-type': 'application/pdf' }); return res.end('%PDF-1.4 no extension'); }
       if (u.pathname === '/doc.pdf') { res.writeHead(200, { 'content-type': 'application/pdf' }); return res.end('%PDF-1.4 statement'); }
       if (u.pathname === '/hop') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); }
@@ -169,6 +207,15 @@ export async function until(fn, ms = 10000, label = 'condition') {
     if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
     await sleep(100);
   }
+}
+
+/** A private copy of the app, and its bin file. A daemon watches the code it was started from and restarts itself when
+ *  that changes, so a test that changes code, or starts daemons, must never do it in the checkout: the user's own daemon
+ *  may be running from there, with other tasks' work in it. */
+export function copyApp() {
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..'), app = path.join(TMP, 'app');
+  for (const d of ['src', 'bin', 'package.json']) fs.cpSync(path.join(root, d), path.join(app, d), { recursive: true });
+  return path.join(app, 'bin', 'tabharbor.js');
 }
 
 export function cleanupTmp() { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {} }

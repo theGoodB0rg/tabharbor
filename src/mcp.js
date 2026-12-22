@@ -37,6 +37,7 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
   // One client for the life of this helper: it reconnects by itself and keeps its token across daemon restarts.
   let client = null;
   const daemon = async () => (client ||= await Client.connect(true, { kind: 'mcp' }));
+  const running = new Map();   // request id -> AbortController: calls the agent may still give up
   const write = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 
   const handlers = {
@@ -48,7 +49,7 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
     }),
     ping: () => ({}),
     'tools/list': () => ({ tools: [...listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema })), ...(hidden.length ? [EXTRA] : [])] }),
-    'tools/call': async ({ name, arguments: args = {} }) => {
+    'tools/call': async ({ name, arguments: args = {} }, signal) => {
       const fail = (text) => ({ isError: true, content: [{ type: 'text', text }] });
       if (name === EXTRA.name) {
         if (!args.tool) return { content: [{ type: 'text', text: catalogue(hidden) }] };
@@ -57,7 +58,7 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
       // A tool this helper does not know may still exist: the daemon may run newer code than this long-lived helper
       // (it upgrades itself; the helper lives as long as its agent). The daemon is the judge of what exists.
       try {
-        const r = await (await daemon()).call(name, args);
+        const r = await (await daemon()).call(name, args, signal);
         const content = [{ type: 'text', text: r.text }];
         if (r.image) content.push({ type: 'image', data: r.image, mimeType: 'image/png' });
         return { content };
@@ -68,11 +69,15 @@ export async function runMcp(version, packs = process.env.TABHARBOR_TOOLS || 'co
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', async (line) => {
     let msg; try { msg = JSON.parse(line); } catch { return; }
-    if (msg.id === undefined) return;                      // notifications need no reply
+    if (msg.method === 'notifications/cancelled') return running.get(msg.params?.requestId)?.abort();
+    if (msg.id === undefined) return;                      // other notifications need nothing
     const h = handlers[msg.method];
     if (!h) return write({ id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } });
-    try { write({ id: msg.id, result: await h(msg.params) }); }
+    const ctl = new AbortController();
+    running.set(msg.id, ctl);
+    try { const result = await h(msg.params, ctl.signal); if (!ctl.signal.aborted) write({ id: msg.id, result }); }   // a cancelled request gets no answer
     catch (e) { write({ id: msg.id, error: { code: -32603, message: e.message } }); }
+    finally { running.delete(msg.id); }
   });
   rl.on('close', () => { client?.close(); process.exit(0); });
 }

@@ -13,12 +13,13 @@
 import { randomBytes } from 'node:crypto';
 import { Err } from './errors.js';
 import { notify } from './notify.js';
-import { condition } from './tab.js';
+import { pause } from './call.js';
+import { condition, met } from './wait.js';
 
 const WORLD = 'tabharbor-handoff', BINDING = '__tabharborHandoff', PREFIX = '⏳ Needs you: ';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** The handoff tool. A first call starts it (ask is required); later calls keep waiting; cancel ends it. */
+/** The handoff tool. A first call starts it (ask is required); later calls keep waiting; cancel ends it. Only the start
+ *  takes a turn on the tab, after the calls sent before it: waiting for the user blocks neither reading nor cancel. */
 export async function handoff(tab, p, cfg, lease) {
   if (p.cancel) {
     if (!tab.handoff) return 'This tab is not handed to the user; nothing to cancel.';
@@ -32,7 +33,7 @@ export async function handoff(tab, p, cfg, lease) {
   const cond = condition(p) ? { selector: p.selector, text: p.text, url: p.url, gone: !!p.gone } : null;
   if (!h) {
     if (!ask) throw new Err('bad_args', 'handoff needs "ask": what the user should do, in a sentence or two.');
-    h = await start(tab, lease, ask, cond, cfg);
+    h = await tab.run(() => start(tab, lease, ask, cond, cfg));
   } else if (cond) h.cond = cond;
   const mins = Math.min(Math.max(Number(p.minutes) || 4, 0.05), 10);
   for (const deadline = Date.now() + mins * 60000; ;) {
@@ -43,7 +44,8 @@ export async function handoff(tab, p, cfg, lease) {
       return h.outcome === 'done' ? `The user pressed Done. The tab is yours again, now on: ${tab.title}\n${tab.url}\nCheck the page before going on.`
         : `The user pressed "I can't do this": the step was not done. The tab is yours again, on: ${tab.title}\n${tab.url}\nAsk the user in your conversation how to proceed, or finish without it.`;
     }
-    if (h.cond && await tab.met(h.cond)) {
+    if (tab.handoff !== h) return 'The handoff was ended while this call waited: the tab is yours again, or was handed over with another request.';
+    if (h.cond && await met(tab, h.cond)) {
       await endHandoff(tab);
       return `Done: ${condition(h.cond)} ${h.cond.gone ? 'is gone' : 'was reached'}. The tab is yours again, now on: ${tab.title}\n${tab.url}`;
     }
@@ -52,7 +54,7 @@ export async function handoff(tab, p, cfg, lease) {
       const unseen = h.notifyError ? ` The desktop notification could not be shown (${h.notifyError}), so the user may not have noticed: tell them in your conversation too.` : '';
       return `Still waiting for the user (${waited} min so far) to: ${h.ask}${unseen}\nCall handoff again (no arguments needed) to keep waiting, or handoff with cancel:true to take the tab back.`;
     }
-    await sleep(300);
+    await pause(300);
   }
 }
 

@@ -136,11 +136,18 @@ async function main() {
 
 const dur = (s) => (s < 120 ? `${s}s` : s < 7200 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
 
+/** A browser's connection in words, from the daemon's own state of it (Browser.state). */
+function connection(b) {
+  if (b.connected) return `connected${b.keeper ? ` (kept open across restarts by keeper pid ${b.keeper.pid}; connections opened: ${b.keeper.opens})` : ''}`;
+  if (b.connecting) return 'connecting now (Chrome may be waiting for its "Allow remote debugging?" prompt to be answered)';
+  return b.failed ? `NOT connected: the last attempt, ${dur(Math.round((Date.now() - b.failed.at) / 1000))} ago, failed with ${b.failed.code}: ${b.failed.message}` : 'not connected';
+}
+
 function printStatus(s) {
   console.log(`daemon: pid ${s.pid}, up ${s.uptimeSeconds}s`);
   const c = s.code;
   if (c) console.log(`code: ${c.running}${!c.pending ? ' (up to date)' : c.broken ? `, new code ${c.onDisk} does not load (see daemon.log)` : `, new code ${c.onDisk} loads ${c.waiting ? `when this is over: ${c.waiting}` : 'within seconds'}`}`);
-  for (const b of s.browsers) console.log(`browser ${b.name}: ${b.connected ? 'connected' : 'not connected'}${b.keeper ? ` (kept open across restarts by keeper pid ${b.keeper.pid}; connections opened: ${b.keeper.opens})` : ''}`);
+  for (const b of s.browsers) console.log(`browser ${b.name}: ${connection(b)}`);
   if (!s.leases.length) return console.log('leases: none');
   for (const l of s.leases) {
     console.log(`lease ${l.id}  task="${l.task}"  browser=${l.browser}  age ${dur(l.ageSeconds)}  idle ${dur(l.idleSeconds)}  ends in ${dur(l.expiresInSeconds)}  held by ${l.bound}`);
@@ -156,14 +163,16 @@ async function doctor() {
   try { cfg = loadConfig(); console.log(`config ${fs.existsSync(CONFIG_FILE) ? CONFIG_FILE : '(defaults; no config file)'}  ok`); }
   catch (e) { return console.log(`config PROBLEM: ${e.message}`); }
   try { console.log(`chrome ${findChrome(cfg.chromePath)}  ok`); } catch (e) { console.log(`chrome PROBLEM: ${e.message}`); }
-  for (const [name, b] of Object.entries(cfg.browsers)) {
-    const p = await probe(b);
-    console.log(`browser ${name}${name === cfg.defaultBrowser ? ' (default)' : ''}: ${p.state} — ${p.detail}`);
-  }
   const c = await Client.connect(false).catch(() => null);
   let s = null;
   if (!c) console.log('daemon: not running (it starts automatically on first use)');
   else { s = await c.call('status'); c.close(); console.log(`daemon: running, pid ${s.pid}, ${s.leases.length} lease(s)`); }
+  for (const [name, b] of Object.entries(cfg.browsers)) {
+    const p = await probe(b), known = s?.browsers.find((x) => x.name === name);
+    // What the daemon knows from using the connection comes first: a port that listens is no proof that Chrome lets it in.
+    const said = known && (known.connected || known.connecting || known.failed) ? `${connection(known)}; ` : '';
+    console.log(`browser ${name}${name === cfg.defaultBrowser ? ' (default)' : ''}: ${said}${p.state === 'listening' ? `Chrome is listening ${p.detail}${said ? '' : '; not connected yet, which only a task (acquire) does: Chrome may then ask the user to Allow it'}` : `${p.state} — ${p.detail}`}`);
+  }
   await helpers(s?.clients || [], s?.pid);
   console.log(`state dir ${HOME}   daemon log ${LOG_FILE}   audit log ${AUDIT_FILE}`);
 }

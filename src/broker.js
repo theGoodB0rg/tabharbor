@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { Browser, IsolatedBrowser, reapIsolated, sweepStaleIsolated } from './browser.js';
 import { Tab } from './tab.js';
 import { Interceptor } from './intercept.js';
-import { saveIfFile } from './download.js';
+import { goTo } from './navigate.js';
 import { endHandoff } from './handoff.js';
 import { Err } from './errors.js';
 import { AUDIT_FILE, HANDOVER_FILE, HOME, JOURNAL_FILE, TAGS_FILE, withDefaults } from './config.js';
@@ -17,6 +17,7 @@ import { Watcher } from './watch.js';
 import { overlay, saveNote } from './overlay.js';
 import { Audit } from './audit.js';
 import { checkUrl, parseHeader, normalizeProxy } from './policy.js';
+import { sleep } from './util.js';
 
 export class Broker {
   leases = new Map();          // leaseId -> lease
@@ -26,7 +27,7 @@ export class Broker {
   #orphans = {};               // browser name -> targetIds left behind by a previous daemon
   #isolated = null;
   #ended = new Map();          // leaseId -> { task, reason, at }: recent leases, so a late call learns why its lease is gone
-  #tokens = new Map();         // connId -> the client's token: how a client is recognised again after a handover
+  #clients = new Map();        // connId -> { token, pid }: how a client is recognised again after a handover
   #handover = null;            // leases and tabs a predecessor handed over, until restore() takes them back
   #track = new Map();          // browser name -> TabTrack: what happened to its tabs since we connected
   #timer; #reaped = Date.now();
@@ -61,7 +62,7 @@ export class Broker {
     const ttlMin = Math.min(asked, this.cfg.maxLeaseTtlMinutes);
     const lease = {
       id: randomBytes(9).toString('base64url'), task: task.slice(0, 80), browser: name, connId, ownerPid: Number(ownerPid) || null,
-      client: connId !== null ? this.#tokens.get(connId) ?? null : null, awaitingUntil: null,
+      client: this.#clients.get(connId)?.token ?? null, clientPid: this.#clients.get(connId)?.pid ?? null, awaitingUntil: null,
       ttlMs: ttlMin * 60000, ttlCapped: asked > ttlMin, created: Date.now(), used: Date.now(), endsAt: Date.now() + this.cfg.maxLeaseHours * 3600000,
       tabs: new Map(), current: null, seq: 0, notes: [], contextId: null, busy: 0, profile: null, profileLabel: null,
       // Optional per-task scope: confine to these hosts, cap request rate, tag every request with a header.
@@ -130,14 +131,17 @@ export class Broker {
 
   /** A client process went away: everything it was holding is reclaimed. */
   clientGone(connId) {
-    this.#tokens.delete(connId);
+    this.#clients.delete(connId);
     for (const l of [...this.leases.values()]) if (l.connId === connId) this.release(l.id, 'client disconnected').catch(() => {});
   }
 
-  /** A client introduced itself. If it held leases before a handover, they are tied to its new connection. */
-  hello(connId, token) {
-    this.#tokens.set(connId, token);
-    for (const l of this.leases.values()) if (l.awaitingUntil && l.client === token) { l.connId = connId; l.awaitingUntil = null; }
+  /** A client introduced itself. If it held leases before a handover, they are tied to its new connection. Returns how
+   *  many leases it holds. */
+  hello(connId, token, pid = null) {
+    this.#clients.set(connId, { token, pid });
+    const mine = [...this.leases.values()].filter((l) => l.client === token);
+    for (const l of mine) if (l.awaitingUntil) Object.assign(l, { connId, clientPid: pid, awaitingUntil: null });
+    return mine.length;
   }
 
   lease(leaseId, connId) {
@@ -197,7 +201,7 @@ export class Broker {
     lease.current = name;
     let text = 'about:blank';
     if (url) {
-      try { text = await tab.run(async () => (await saveIfFile(tab, url, this.cfg, lease)) ?? tab.navigate(url)); }
+      try { text = await tab.run(async () => goTo(tab, url, this.cfg, lease)); }
       catch (e) { if (e.code === 'not_shown' || e.code === 'navigation_blocked') e.message = `opened ${name}, but ${e.message}`; throw e; }
     }
     return { name, text };
@@ -433,7 +437,7 @@ export class Broker {
   }
 
   touch(lease) { lease.used = Date.now(); }
-  takeNotes(lease) { const n = lease.notes; lease.notes = []; return n; }
+  takeNotes(lease) { const n = [...new Set(lease.notes)]; lease.notes = []; return n; }
 
   // ---- browser connections ----------------------------------------------------------------------------------
   #browserOf(lease) { return lease.browser === 'isolated' ? this.#isolated : this.#browsers.get(lease.browser); }
@@ -526,7 +530,8 @@ export class Broker {
     for (const l of [...this.leases.values()]) {
       // Waiting for the user is not idleness, up to handoffMaxMinutes: past that the agent is presumed gone.
       if (l.busy || [...l.tabs.values()].some((t) => t.handoff && now - t.handoff.started < this.cfg.handoffMaxMinutes * 60000)) { l.used = now; continue; }
-      if (l.awaitingUntil && now > l.awaitingUntil) this.release(l.id, 'its agent did not reconnect after Tabharbor restarted').catch(() => {});
+      // An idle agent's helper may be one that only comes back with its next call: while it runs, its lease is its own.
+      if (l.awaitingUntil && now > l.awaitingUntil && !(l.clientPid && pidAlive(l.clientPid))) this.release(l.id, 'its agent did not reconnect after Tabharbor restarted').catch(() => {});
       else if (now - l.used > l.ttlMs) this.release(l.id, `expired after ${Math.round(l.ttlMs / 60000)} min idle`).catch(() => {});
       else if (now > l.endsAt) this.release(l.id, `reached the maximum lease length of ${this.cfg.maxLeaseHours} h`).catch(() => {});
       else if (l.ownerPid && !pidAlive(l.ownerPid)) this.release(l.id, `owner process ${l.ownerPid} exited`).catch(() => {});
@@ -606,7 +611,7 @@ export class Broker {
         for (const [n, t] of l.tabs) if (t.handoff) { await endHandoff(t); l.notes.push(`Tabharbor restarted (forced), so the handoff of ${n} to the user ended. Hand it over again if it is still needed.`); }
       }
     }
-    const KEEP = ['id', 'task', 'browser', 'ownerPid', 'client', 'ttlMs', 'ttlCapped', 'created', 'used', 'endsAt', 'current', 'seq', 'notes', 'profile', 'profileLabel', 'allowed', 'rate', 'header', 'proxy', 'routes', 'gone'];
+    const KEEP = ['id', 'task', 'browser', 'ownerPid', 'client', 'clientPid', 'ttlMs', 'ttlCapped', 'created', 'used', 'endsAt', 'current', 'seq', 'notes', 'profile', 'profileLabel', 'allowed', 'rate', 'header', 'proxy', 'routes', 'gone'];
     return {
       at: Date.now(),
       // Reconnected at once, even with no lease on them, so the keeper's connection is taken up before it lapses.
@@ -677,7 +682,7 @@ export class Broker {
   status() {
     const now = Date.now();
     return {
-      browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => ({ name: b.name, connected: !!b.cdp && !b.cdp.closed, keeper: (!b.cdp?.closed && b.cdp?.keeper) || null })),
+      browsers: [...this.#browsers.values(), ...(this.#isolated ? [this.#isolated] : [])].map((b) => b.state()),
       leases: [...this.leases.values()].map((l) => ({
         id: l.id.slice(0, 4) + '…', task: l.task, browser: l.browser + (l.profileLabel ? ` / ${l.profileLabel}` : ''), tabs: [...l.tabs].map(([name, t]) => ({ name, url: t.url })),
         ageSeconds: Math.round((now - l.created) / 1000), idleSeconds: Math.round((now - l.used) / 1000),
@@ -700,5 +705,4 @@ export class Broker {
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }

@@ -1,13 +1,13 @@
 {
   "name": "tabharbor",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Let many AI agents share one logged-in Chrome at once: per-task tab leases, hard ownership, automatic cleanup. MCP + CLI, zero dependencies.",
   "type": "module",
   "bin": { "tabharbor": "bin/tabharbor.js" },
   "files": ["bin", "src", "README.md", "LICENSE"],
   "engines": { "node": ">=22" },
   "scripts": {
-    "test": "node --test --test-concurrency=1 --test-timeout=90000 test/broker.test.js test/daemon.test.js"
+    "test": "node --test --test-concurrency=2 --test-timeout=90000 \"test/*.test.js\""
   },
   "keywords": ["mcp", "browser", "chrome", "cdp", "agents", "automation", "multi-agent"],
   "license": "UNLICENSED",

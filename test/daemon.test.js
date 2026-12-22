@@ -1,13 +1,12 @@
 // Process-level tests: real daemon, real CLI and MCP client processes, real crashes.
-import { CHROME_ARGS, cleanupTmp, outsider, profileDir, sleep, startSite, until } from './helpers.js';
+import { CHROME_ARGS, cleanupTmp, copyApp, outsider, profileDir, sleep, startSite, until } from './helpers.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 
-const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'tabharbor.js');
+const BIN = copyApp();   // never the checkout itself: see copyApp
 const HOME = process.env.TABHARBOR_HOME;
 // pythonPath: no overlay window pops up on the machine running the tests (watch shows one to the user).
 fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ defaultBrowser: 'd', pythonPath: 'no-such-python', browsers: { d: { userDataDir: profileDir('d'), args: CHROME_ARGS } } }));
@@ -25,7 +24,8 @@ function mcpClient(...args) {
   proc.stdout.on('data', (d) => { buf += d; for (let i; (i = buf.indexOf('\n')) >= 0;) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); pending.get(m.id)?.(m); pending.delete(m.id); } });
   const request = (method, params) => new Promise((resolve) => { pending.set(++id, resolve); proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
   const tool = async (name, args = {}) => { const r = (await request('tools/call', { name, arguments: args })).result; return { text: r.content[0].text, title: r.content[0].text.split('\n')[0], isError: !!r.isError }; };
-  return { proc, request, tool };
+  const cancellable = (name, args) => { request('tools/call', { name, arguments: args }); const requestId = id; return { cancel: () => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } }) + '\n') }; };
+  return { proc, request, tool, cancellable };
 }
 
 let site, o;
@@ -112,11 +112,12 @@ test('upgrade: a new daemon takes over every lease and tab; agents carry on with
   await a.tool('acquire', { task: 'mcp-upgrade' });
   await a.tool('tab_open', { url: `${site.url}/quiz` });
   assert.match((await a.tool('extra', { tool: 'watch', args: { timeoutMs: 1000 } })).text, /question: "1\. First question"/);
+  assert.match((await a.tool('extra', { tool: 'watch', args: { timeoutMs: 5000 } })).text, /question: "2\. Second question"/);
   const cliLease = await ok('acquire', 'cli-upgrade', '-q');
   await ok('tab_open', `${site.url}/page?id=kept`, '--lease', cliLease);
   const before = await status();
   // A watch that is waiting when the daemon hands over is repeated on the new one, and still returns normally.
-  const waiting = a.tool('extra', { tool: 'watch', args: { timeoutMs: 4000 } });
+  const waiting = a.tool('extra', { tool: 'watch', args: { timeoutMs: 6000 } });
   await sleep(300);
   assert.match(await ok('upgrade'), /upgrading/);
   const w = await waiting;
@@ -155,11 +156,40 @@ test('upgrade waits for state a restart would drop, unless forced; new code on d
   assert.match(await ok('tab_list', '--lease', lease), /emulate settings on it were reset/);
   await ok('release', '--lease', lease);
   // Changed code is noticed, left to settle, checked, and handed over to with nobody asking.
-  const quiet = await pidNow();
+  // Code that only has a newer date (a checkout, a test run, an editor saving without a change) is not new code.
+  const quiet = await pidNow(), before = (await status()).code.onDisk;
   const file = path.join(path.dirname(BIN), '..', 'src', 'errors.js'), now = new Date();
   fs.utimesSync(file, now, now);
+  assert.equal((await status()).code.onDisk, before); assert.equal((await status()).code.pending, false);
+  fs.appendFileSync(file, '// changed\n');
   await until(async () => { const p = await pidNow(); return p && p !== quiet; }, 30000, 'automatic upgrade');
   assert.equal((await status()).code.pending, false);
+});
+
+test('no call is lost while the daemon restarts, an idle agent keeps its lease, and a call given up ends', async (t) => {
+  const idle = mcpClient(), agents = [mcpClient(), mcpClient(), mcpClient()];
+  t.after(() => { for (const x of [idle, ...agents]) x.proc.kill(); });
+  await idle.tool('acquire', { task: 'idle' });
+  await idle.tool('tab_open', { url: `${site.url}/page?id=idle` });
+  // Three agents never stop calling while the daemon hands over twice.
+  const failed = []; let calls = 0, going = true;
+  const busy = agents.map(async (a) => { while (going) { const r = await a.tool('extra', { tool: 'activity' }); calls++; if (r.isError) failed.push(r.text); } });
+  for (let i = 0; i < 2; i++) {
+    const pid = (await status()).pid;
+    await until(async () => (await cli('upgrade')).code === 0, 10000, 'a moment between two calls');
+    await until(async () => { const p = (await status().catch(() => ({}))).pid; return p && p !== pid; }, 15000, 'handover');
+    await sleep(500);
+  }
+  going = false; await Promise.all(busy);
+  assert.deepEqual(failed, [], `of ${calls} calls`); assert.ok(calls > 50, `${calls} calls were made`);
+  // The idle agent made no call since; its helper went back to the new daemon by itself.
+  assert.equal((await status()).leases.find((l) => l.task === 'idle').bound, 'client');
+  // The agent gives a call up (MCP notifications/cancelled): the tab is free at once.
+  const started = Date.now(), given = idle.cancellable('wait', { text: 'never there', timeoutMs: 20000 });
+  await sleep(500); given.cancel();
+  assert.equal((await idle.tool('eval', { js: 'document.title' })).title, 'page idle');
+  assert.ok(Date.now() - started < 5000, 'the wait that was given up is not waited out');
+  await idle.tool('release');
 });
 
 test('stopping the daemon leaves the shared browser running, and ends the keeper', async () => {

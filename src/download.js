@@ -6,17 +6,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { Err } from './errors.js';
 import { checkScope, checkUrl, headerFor, outputPath, rateWait } from './policy.js';
 import { HOME } from './config.js';
+import { click } from './act.js';
+import { current, pause } from './call.js';
 
 const MAX_HOPS = 10, MAX_RESUMES = 3;
 // URLs that name a file. Opened in the browser, they are what download managers (IDM's extension) watch for and take,
 // with a dialog on the user's screen, whatever Tabharbor does inside the tab. So they are not opened in the browser:
 // the daemon fetches them with the tab's login, where no browser extension can see the request.
-const FILE_URL = /\.(pdf|zip|rar|7z|gz|tgz|bz2|xz|tar|exe|msi|msix|dmg|pkg|deb|rpm|apk|iso|img|bin|mp4|m4v|mkv|mov|avi|wmv|webm|flv|mp3|m4a|aac|wav|flac|ogg|wma|docx?|xlsx?|pptx?|odt|ods|odp|rtf|csv|epub|psd|torrent)$/i;
+export const FILE_URL = /\.(pdf|zip|rar|7z|gz|tgz|bz2|xz|tar|exe|msi|msix|dmg|pkg|deb|rpm|apk|iso|img|bin|mp4|m4v|mkv|mov|avi|wmv|webm|flv|mp3|m4a|aac|wav|flac|ogg|wma|docx?|xlsx?|pptx?|odt|ods|odp|rtf|csv|epub|psd|torrent)$/i;
 
 /** Where files of a task go when the agent did not say: ~/.tabharbor/downloads/<task>. */
 export function taskDir(lease) {
@@ -35,28 +36,6 @@ export function viewable(mime, file = '') {
   const m = String(mime || '').split(';')[0].trim().toLowerCase();
   return VIEWABLE.test(m) ? m : VIEW_EXT[path.extname(file).toLowerCase()] || null;
 }
-/** Show a saved file in the tab, and say so in the words an agent needs: where the file is, and how to read it. */
-export async function showSaved(tab, file, mime, before) {
-  await tab.navigate(pathToFileURL(file).href);
-  return `It is shown in the tab from that copy, in Chrome's own ${mime === 'application/pdf' ? 'PDF viewer' : 'media player'}. snapshot and text cannot read inside the viewer: read ${file} itself for the content. back returns to ${before}.`;
-}
-
-/** If `url` names a file, fetch it outside the browser into the task's folder and say so; null if it is not a file
- *  URL, or turned out to be a page (which the caller then opens in the tab as usual). A file Chrome can show (a PDF,
- *  audio, video) is then shown in the tab from the saved copy. */
-export async function saveIfFile(tab, url, cfg, lease) {
-  let u; try { u = new URL(url, /^https?:/.test(tab.url) ? tab.url : undefined); } catch { return null; }
-  if (!/^https?:$/.test(u.protocol) || !FILE_URL.test(u.pathname)) return null;
-  const dir = taskDir(lease);
-  // An error answer (404, a sign-in redirect loop) is opened in the tab like any page, so the agent sees it.
-  const saved = await save(tab, u.href, { dest: dir, out: dir + path.sep, cfg, lease, onlyFile: true })
-    .catch((e) => { if (e.code === 'download_failed') return null; throw e; });
-  if (!saved) return null;
-  const head = `${u.href} is a file, not a page. Tabharbor fetched it directly with the tab's login, not through the browser (so no download manager took it), and ${saved.text}.`;
-  const before = tab.url, shown = viewable(saved.type, saved.file);
-  return shown ? `${head} ${await showSaved(tab, saved.file, shown, before)}` : `${head} The tab is still on ${before}.`;
-}
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function download(tab, { path: out, url, target, timeoutMs = 15000 } = {}, cfg = {}, lease = null) {
   if (!url && !target) throw new Err('bad_args', 'download needs a url, or a target to take the link from or to click.');
@@ -73,7 +52,8 @@ export async function download(tab, { path: out, url, target, timeoutMs = 15000 
 
 /** Fetch `url` with the tab's login and write it to dest (a file, or a folder to keep the server's name).
  *  Returns { file, type, text }, or null when onlyFile is set and the answer is a page. */
-async function save(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
+export function save(tab, url, opts) { const c = current(); return c ? c.untimed(() => fetchTo(tab, url, opts)) : fetchTo(tab, url, opts); }
+async function fetchTo(tab, url, { dest, out, cfg, lease, onlyFile = false }) {
   url = new URL(url, tab.url).href;
   let res = await fetchWithSession(tab, url, cfg, lease);
   // Asked for a file but given a page (a sign-in wall, an error page): the caller opens it in the tab instead.
@@ -127,7 +107,7 @@ async function clickDownload(tab, target, timeoutMs, ctx) {
   let caught = null;
   tab.fileWaiter = (f) => { caught = f; };   // a file response the tab's interceptor took before Chrome saw it
   try {
-    await tab.click(target);
+    await click(tab, target);
     let d = await until(async () => caught || (await chrome.find()) || tab.dev.downloadSince(mark), timeoutMs);
     if (d && d === caught) return place(caught, ctx);
     // A stopped response is also what Chrome's own download looks like for a moment, before Chrome announces it.
@@ -208,7 +188,7 @@ async function watchDownloads(tab) {
   return {
     async find() {
       if (!seen.size) return null;
-      const frames = await tab.frameIds().catch(() => new Set());
+      const frames = await tab.frames.ids().catch(() => new Set());
       return [...seen.values()].find((d) => frames.has(d.frameId) || popups.has(d.frameId)) || null;
     },
     get: (guid) => seen.get(guid),
@@ -230,7 +210,7 @@ async function until(fn, ms) {
     const v = await fn();
     if (v) return v;
     if (Date.now() > end) return null;
-    await sleep(150);
+    await pause(150);
   }
 }
 
@@ -248,8 +228,8 @@ async function fetchWithSession(tab, url, cfg, lease, extra = {}) {
     const { cookies } = await tab.send('Network.getCookies', { urls: [url] });
     const headers = { ...(ua && { 'user-agent': ua }), ...(cookies.length && { cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; ') }), ...referrer(tab.url, u), ...headerFor(lease?.header, lease?.allowed, url), ...extra };
     let res;
-    try { res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(300000) }); }
-    catch (e) { throw new Err('download_failed', `Could not fetch ${u.host}: ${e.cause?.code || e.message}`); }
+    try { res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.any([AbortSignal.timeout(300000), ...(current() ? [current().signal] : [])]) }); }
+    catch (e) { if (e instanceof Err) throw e; throw new Err('download_failed', `Could not fetch ${u.host}: ${e.cause?.code || e.message}`); }
     const next = res.status >= 300 && res.status < 400 && res.headers.get('location');
     if (next) { url = new URL(next, url).href; continue; }
     if (!res.ok) throw new Err('download_failed', `${u.host} answered ${res.status} ${res.statusText}. A signed link may have expired or be single-use; get a fresh one from the page.`);

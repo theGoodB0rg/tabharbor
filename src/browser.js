@@ -11,8 +11,8 @@ import { connectViaKeeper } from './keeper.js';
 import { Err } from './errors.js';
 import { defaultChromeUserDataDir, findChrome } from './config.js';
 import { PROBE_URL } from './tabtrack.js';
+import { sleep } from './util.js';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
 function portOpen(port) {
@@ -44,12 +44,13 @@ function profileInUse(userDataDir) {
   } catch { return false; }
 }
 
-/** Describe a configured browser without connecting to it (so it never triggers Chrome's Allow prompt). */
+/** Describe a configured browser without connecting to it (so it never triggers Chrome's Allow prompt). A port that
+ *  listens does not mean Chrome will let us in: whether it did is known only from Browser.state(). */
 export async function probe(cfg) {
   if (cfg.endpoint) return { state: 'endpoint', detail: cfg.endpoint };
   const active = cfg.userDataDir && readActivePort(cfg.userDataDir);
-  if (active && await portOpen(active.port)) return { state: 'ready', detail: `debugging on port ${active.port}` };
-  if (cfg.port && await portOpen(cfg.port)) return { state: 'ready', detail: `debugging on port ${cfg.port}` };
+  if (active && await portOpen(active.port)) return { state: 'listening', detail: `on port ${active.port}` };
+  if (cfg.port && await portOpen(cfg.port)) return { state: 'listening', detail: `on port ${cfg.port}` };
   if (!cfg.userDataDir) return { state: 'down', detail: `nothing listening on port ${cfg.port}` };
   const isDefault = samePath(cfg.userDataDir, defaultChromeUserDataDir());
   if (profileInUse(cfg.userDataDir)) return { state: 'blocked', detail: 'Chrome is running on this profile without remote debugging' + (isDefault ? ' (enable it at chrome://inspect/#remote-debugging)' : ' (close it; it will be relaunched with debugging)') };
@@ -58,7 +59,7 @@ export async function probe(cfg) {
 }
 
 export class Browser {
-  #connecting = null;
+  #connecting = null; #failed = null;
   cdp = null;
   isolated = false;
 
@@ -68,9 +69,13 @@ export class Browser {
   /** Concurrent callers share one attempt, so a profile can never be launched or attached twice at once. */
   ensure() {
     if (this.cdp && !this.cdp.closed) return Promise.resolve(this.cdp);
-    this.#connecting ||= this.#connect().finally(() => { this.#connecting = null; });
+    this.#connecting ||= this.#connect().then((cdp) => { this.#failed = null; return cdp; }, (e) => { this.#failed = { at: Date.now(), code: e.code || 'internal', message: e.message }; throw e; })
+      .finally(() => { this.#connecting = null; });
     return this.#connecting;
   }
+  /** Whether Tabharbor is connected to it, and if not, how the last attempt ended: what acquire reports and what
+   *  doctor shows are this one thing. */
+  state() { const connected = !!this.cdp && !this.cdp.closed; return { name: this.name, connected, connecting: !!this.#connecting, failed: connected ? null : this.#failed, keeper: (connected && this.cdp.keeper) || null }; }
 
   async #connect() {
     const wsUrl = await this.#endpoint();

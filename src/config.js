@@ -19,7 +19,9 @@ export const TAGS_FILE = path.join(HOME, 'tags.json');         // named tags on 
 // A named pipe / unix socket: reachable only by local processes of this user, never by a web page.
 const pipeId = process.env.TABHARBOR_HOME ? '-' + Buffer.from(HOME).toString('hex').slice(-16) : '';
 export const PIPE = process.platform === 'win32' ? `\\\\.\\pipe\\${NAME}-${os.userInfo().username}${pipeId}` : path.join(HOME, 'daemon.sock');
-export const KEEPER_PIPE = process.platform === 'win32' ? `${PIPE}-keeper` : path.join(HOME, 'keeper.sock');   // keeper.js
+// keeper.js. TABHARBOR_KEEPER lets a trial daemon (its own TABHARBOR_HOME, code from a worktree) work in the real browser
+// over the connection the running daemon already has, so Chrome does not ask the user to Allow another one.
+export const KEEPER_PIPE = process.env.TABHARBOR_KEEPER || (process.platform === 'win32' ? `${PIPE}-keeper` : path.join(HOME, 'keeper.sock'));
 
 export function defaultChromeUserDataDir() {
   if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'User Data');

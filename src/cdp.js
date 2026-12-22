@@ -1,6 +1,7 @@
 // One browser-level CDP websocket with flat sessions. No dependencies: uses Node's built-in WebSocket.
 // This is the only file that speaks the wire protocol.
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import { Err } from './errors.js';
 
 const LATE_MS = 10 * 60000;   // how long a timed-out command's answer is still watched for
@@ -88,14 +89,29 @@ export function openSocket(wsUrl, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const ws = new WebSocket(wsUrl);
-    const fail = () => {
+    const fail = async () => {
       clearTimeout(timer);
+      const quick = Date.now() - started <= 1500 && await refusal(wsUrl);
       reject(Date.now() - started > 1500
         ? new Err('allow_pending', `Chrome is waiting for its "Allow remote debugging?" prompt to be answered (waited ${Math.round((Date.now() - started) / 1000)}s). Click Allow in the Chrome window, then retry. Chrome asks whenever Tabharbor opens a new connection to it: after Chrome restarts, or after Tabharbor was stopped.`)
-        : new Err('browser_unreachable', `Cannot connect to ${wsUrl}`));
+        : new Err('browser_unreachable', `${quick || `Nothing answers at ${wsUrl}`}. Ask the user to open chrome://inspect/#remote-debugging in that Chrome, check that "Allow remote debugging for this browser instance" is on, and answer the prompt Chrome shows; then retry.`));
     };
     const timer = setTimeout(() => { fail(); try { ws.close(); } catch {} }, timeoutMs);
     ws.onopen = () => { clearTimeout(timer); ws.onerror = null; resolve(ws); };
     ws.onerror = fail;
+  });
+}
+
+/** What Chrome says when it turns a debugging connection away at once (a websocket reports only that it failed), or
+ *  null if nothing answers there. */
+function refusal(wsUrl) {
+  return new Promise((resolve) => {
+    const u = new URL(wsUrl);
+    const req = http.get({ host: u.hostname, port: u.port, path: u.pathname, headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGFiaGFyYm9yLWNoZWNrIQ==' } });
+    const done = (v) => { clearTimeout(timer); req.destroy(); resolve(v); };
+    const timer = setTimeout(() => done(null), 1000);
+    req.once('response', (r) => done(`Chrome refused the debugging connection (HTTP ${r.statusCode} ${r.statusMessage})`));
+    req.once('upgrade', () => done('Chrome refused the debugging connection once, and accepts it now'));
+    req.on('error', () => done(null));
   });
 }
